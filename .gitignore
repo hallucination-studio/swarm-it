@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.swarm-it/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite*
+.DS_Store
+*.log
+.env
+.env.*
+coverage/
+apps/desktop/src-tauri/target/
