@@ -20,7 +20,6 @@ import type {
 declare global {
   interface Window {
     __SWARM_DAEMON_URL__?: string;
-    __TAURI_INTERNALS__?: { invoke?: (command: string) => Promise<unknown> };
   }
 }
 
@@ -29,12 +28,6 @@ const normalize = (url: unknown) => typeof url === "string" ? url.trim().replace
 export async function resolveDaemonBaseUrl(): Promise<string> {
   const injected = normalize(window.__SWARM_DAEMON_URL__);
   if (injected) return injected;
-  try {
-    const native = normalize(await window.__TAURI_INTERNALS__?.invoke?.("get_daemon_url"));
-    if (native) return native;
-  } catch {
-    // The desktop bridge may be present before the command is available.
-  }
   return normalize(import.meta.env.VITE_DAEMON_URL);
 }
 

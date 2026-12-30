@@ -16,28 +16,18 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   delete window.__SWARM_DAEMON_URL__;
-  delete window.__TAURI_INTERNALS__;
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
 
 describe("daemon discovery", () => {
-  it("prioritizes the injected URL, native bridge, environment and relative origin", async () => {
+  it("prioritizes the injected URL, environment variable, and relative origin", async () => {
     vi.stubEnv("VITE_DAEMON_URL", "https://env///");
-    const invoke = vi.fn().mockResolvedValue("http://desktop/");
     window.__SWARM_DAEMON_URL__ = "  http://injected/ ";
-    window.__TAURI_INTERNALS__ = { invoke };
     expect(await resolveDaemonBaseUrl()).toBe("http://injected");
-    expect(invoke).not.toHaveBeenCalled();
     window.__SWARM_DAEMON_URL__ = " ";
-    expect(await resolveDaemonBaseUrl()).toBe("http://desktop");
-    expect(invoke).toHaveBeenCalledWith("get_daemon_url");
-    invoke.mockRejectedValueOnce(new Error("unavailable"));
     expect(await resolveDaemonBaseUrl()).toBe("https://env");
-    invoke.mockResolvedValueOnce("");
-    expect(await resolveDaemonBaseUrl()).toBe("https://env");
-    delete window.__TAURI_INTERNALS__;
     vi.stubEnv("VITE_DAEMON_URL", "");
     expect(await resolveDaemonBaseUrl()).toBe("");
   });

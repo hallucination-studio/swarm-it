@@ -5,8 +5,8 @@ import type { SwarmDatabase } from "../db/index.js";
 import type { PtySupervisor } from "../pty/index.js";
 
 export function allowedOrigin(origin?: string) {
-  return origin === undefined || origin === "tauri://localhost" ||
-    /^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin);
+  return origin === undefined ||
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
 }
 
 interface Subscription {

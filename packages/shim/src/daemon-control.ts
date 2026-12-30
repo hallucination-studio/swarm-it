@@ -334,28 +334,6 @@ export function detectInstalledClis(env: NodeJS.ProcessEnv = process.env): Recor
   };
 }
 
-export function resolveDesktopExecutable(): string | null {
-  const repoRoot = resolveRepoRoot();
-  const candidates = [
-    ...(repoRoot
-      ? [
-          join(repoRoot, "apps/desktop/src-tauri/target/release/swarm-it-desktop"),
-          join(repoRoot, "apps/desktop/src-tauri/target/debug/swarm-it-desktop"),
-        ]
-      : []),
-    "/Applications/swarm-it.app/Contents/MacOS/swarm-it-desktop",
-  ];
-  for (const candidate of candidates) {
-    try {
-      accessSync(candidate, constants.X_OK);
-      return candidate;
-    } catch {
-      // Keep scanning.
-    }
-  }
-  return null;
-}
-
 export const DAEMON_USAGE = `Usage: swarm-it daemon <ensure|start|stop|restart|status> [options]
 
 Options:
@@ -494,12 +472,10 @@ export async function runDaemonCli(options: {
 
 export const UI_USAGE = `Usage: swarm-it ui [options]
 
-Launches the native swarm-it Desktop app (attached to the shared local daemon & SQLite history)
-or opens the Web Console in your default browser.
+Ensures the local daemon is running and opens the optional Web Console in your default browser.
 
 Options:
-  --web              Open browser console instead of native Desktop binary
-  --no-open          Ensure daemon is running and print URL without launching UI
+  --no-open          Ensure daemon is running and print URL without opening a browser
   --daemon <url>     Explicit daemon URL
   --json             Output JSON
   -h, --help         Show this help message`;
@@ -545,36 +521,23 @@ export async function runUiCli(options: {
       autoStart: true,
     });
 
-    const desktopBin = values.web ? null : resolveDesktopExecutable();
-    let launched: "desktop" | "browser" | "none" = "none";
+    let launched: "browser" | "none" = "none";
 
     if (!values["no-open"]) {
-      if (desktopBin) {
-        const child = spawn(desktopBin, [], {
-          detached: true,
-          stdio: "ignore",
-          env: { ...env, SWARM_DAEMON_URL: url },
-        });
-        child.unref();
-        launched = "desktop";
-      } else {
-        const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-        const openArgs = process.platform === "win32" ? ["/c", "start", "", url] : [url];
-        const child = spawn(opener, openArgs, { detached: true, stdio: "ignore", env });
-        child.unref();
-        launched = "browser";
-      }
+      const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+      const openArgs = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+      const child = spawn(opener, openArgs, { detached: true, stdio: "ignore", env });
+      child.unref();
+      launched = "browser";
     }
 
-    const payload = { url, launched, desktopBinary: desktopBin };
+    const payload = { url, launched };
     if (values.json) {
       stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    } else if (launched === "desktop") {
-      stdout.write(`Launched swarm-it Desktop attached to ${url}\n`);
     } else if (launched === "browser") {
-      stdout.write(`Opened swarm-it Record Console at ${url}\n`);
+      stdout.write(`Opened swarm-it Web Console at ${url}\n`);
     } else {
-      stdout.write(`swarm-it Record Console ready at ${url}\n`);
+      stdout.write(`swarm-it Web Console ready at ${url}\n`);
     }
     return 0;
   } catch (error) {

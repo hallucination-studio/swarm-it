@@ -1,8 +1,8 @@
-# swarm-it (v2 — CLI-First AND-OR Frontier Engine, Agent Skills & Desktop Observatory)
+# swarm-it (v2 — Agent-First CLI & AND-OR Frontier Engine)
 
-`swarm-it` orchestrates heterogeneous coding CLIs (`dsh`, `codex`, `agy` / `anti`, `pi`, `generic`) as **stateless ephemeral pulses** over a **non-centralized AND-OR Frontier Graph**—governed by **Frozen Interface Contracts**, **External Deterministic Oracles**, **Loop Circuit Breakers**, and an immutable **Falsification Ledger**.
+`swarm-it` orchestrates heterogeneous coding CLIs (`codex`, `agy` / `anti`, `dsh`, `pi`, `generic`) as **stateless ephemeral pulses** over a **non-centralized AND-OR Frontier Graph**—governed by **Frozen Interface Contracts**, **External Deterministic Oracles**, **Loop Circuit Breakers**, and an immutable **Falsification Ledger**.
 
-Runs are **triggered from the command line or via Agent Skills** (`dsh`, `codex`, `anti`), while **Desktop & Web Console** attach to the same shared SQLite store (`~/.swarm-it/local.sqlite` + `~/.swarm-it/daemon.json`) to inspect live and historical runs, AND-OR trees, proposals, terminal replays, and verified branch diffs.
+Designed first-class to be invoked directly by coding agents (such as `codex`, `anti`, and `dsh`) via the CLI and Agent Skills. An optional lightweight **Web Console** (`http://127.0.0.1:4318`) attaches to the same local SQLite store (`~/.swarm-it/local.sqlite`) to inspect live and historical runs, AND-OR trees, proposals, terminal replays, and verified branch diffs.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the AND-OR Frontier specification, [`skills/swarm-it/SKILL.md`](skills/swarm-it/SKILL.md) for the Agent Skill specification, and [`skills/swarm-it/references/requirement-template.md`](skills/swarm-it/references/requirement-template.md) for the open-ended Outcome Brief template.
 
@@ -20,7 +20,7 @@ pnpm build
 # and start the shared persistent background daemon (~/.swarm-it/local.sqlite):
 bash skills/swarm-it/scripts/bootstrap.sh
 
-# Check CLI, skill targets, Desktop binary, and daemon health:
+# Check CLI, skill targets, and daemon health:
 swarm-it doctor
 ```
 
@@ -50,7 +50,7 @@ swarm-it start \
   --wait \
   "Maximize cache throughput and simplify the hot path without breaking existing contracts"
 
-# 3. Inspect historical & live records (shared with Desktop app):
+# 3. Inspect historical & live records:
 swarm-it list                  # List recorded runs (--here filters current repo)
 swarm-it status [run-id]       # Full AND-OR tree, proposals, Falsification Ledger & pulses
 swarm-it watch [run-id]        # Follow live Frontier events
@@ -59,7 +59,7 @@ swarm-it diff [run-id] --stat  # Inspect verified branch diff relative to worksp
 swarm-it apply [run-id]        # Apply verified branch / 3-way patch onto workspace
 swarm-it cancel [run-id]       # Cancel an active run
 
-# 4. Launch Desktop Record Observatory (or Web Console fallback):
+# 4. Open optional local Web Console (http://127.0.0.1:4318):
 swarm-it ui
 
 # 5. Manage Agent Skills & Background Daemon:
@@ -98,8 +98,7 @@ When invoking `swarm-it` from another agent (or writing a brief yourself), start
 | [`@swarm-it/protocol`](packages/protocol) | Zod schemas for `FrontierNode` (`OR` / `AND` / `LEAF`), `ContractSpec`, `OracleResult`, `NodeProposal`, `FalsificationEntry`, `TeamRun`, `RunMember` (`codex` / `agy` / `dsh` / `pi` / `generic`), REST DTOs, and WebSocket envelopes. |
 | [`@swarm-it/shim`](packages/shim) | User & Agent CLI control plane (`setup`, `doctor`, `skills`, `daemon`, `start`, `list`, `status`, `watch`, `logs`, `diff`, `apply`, `cancel`, `ui`) + internal pulse primitives (`propose`, `adjudicate`, `fission`, `escalate`, `deliver`, `ledger`, `hook`, `run`, `emit`). |
 | [`@swarm-it/daemon`](packages/daemon) | Fastify + WebSocket + `node:sqlite` (prepared-statement cached, `O(1)` insight aggregation) Frontier Scheduler, External Deterministic Oracle, Dirty-Workspace Snapshot `WorktreeManager`, TTL-cached Adaptive Router, and 16ms micro-batched `PtySupervisor`. |
-| [`@swarm-it/web`](apps/web) | React, Vite & Tailwind Record Observatory: searchable/filterable Session Archive, AND-OR tree visualizer, 1-click OR adjudication, CLI companion command bar, Falsification Ledger, PTY terminals, and verified branch diffs. |
-| [`@swarm-it/desktop`](apps/desktop) | Tauri native desktop app that automatically discovers & attaches to the active local daemon (`~/.swarm-it/daemon.json` / `:4318` / `~/.swarm-it/local.sqlite`). |
+| [`@swarm-it/web`](apps/web) | Optional local browser observer (`http://127.0.0.1:4318`): React, Vite & Tailwind UI for Session Archive, AND-OR tree visualizer, 1-click OR adjudication, Falsification Ledger, PTY terminals, and verified branch diffs. |
 
 ## Verification
 

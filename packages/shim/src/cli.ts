@@ -26,7 +26,7 @@ import { runWrappedCommand } from "./run.js";
 import { runDoctorCli, runSetupCli, runSkillsCli } from "./skills.js";
 
 const usage = `Usage:
-  User & Agent Control Plane (auto-connects to shared Desktop/Daemon SQLite store):
+  Agent & CLI Control Plane (local daemon + ~/.swarm-it/local.sqlite):
     swarm-it setup [options]
     swarm-it doctor [--json]
     swarm-it skills <install|status|uninstall> [--target all|dsh|codex|anti|agents] [--project]
@@ -39,7 +39,7 @@ const usage = `Usage:
     swarm-it diff [run-id] [--stat] [--json]
     swarm-it apply [run-id] [--json]
     swarm-it cancel [run-id] [--json]
-    swarm-it ui [--web] [--no-open]
+    swarm-it ui [--no-open] [--json]
 
   Frontier Pulse & Telemetry Primitives (inside wrapped dsh / codex / agy / pi pulses):
     swarm-it propose --title <title> --summary <text> [options]
@@ -82,7 +82,7 @@ if (invokedAsHook) {
     process.exitCode = await runSkillsCli({ args: rest });
   } else if (subcommand === "daemon") {
     process.exitCode = await runDaemonCli({ args: rest });
-  } else if (subcommand === "ui" || subcommand === "desktop" || subcommand === "open") {
+  } else if (subcommand === "ui" || subcommand === "open") {
     process.exitCode = await runUiCli({ args: rest });
   } else if (subcommand === "start" || subcommand === "launch") {
     process.exitCode = await runStartCli({ args: rest });

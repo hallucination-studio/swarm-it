@@ -74,7 +74,7 @@ swarm-it apply [run-id]
 ```
 
 If `--human-approval` paused an `OR` run at `AWAITING_HUMAN`:
-1. Either open Desktop (`swarm-it ui`) and pick the winner visually, OR
+1. Either open the Web Console (`swarm-it ui`) and pick the winner visually, OR
 2. Inspect proposals with `swarm-it status <run-id> --json` and adjudicate via CLI:
 
 ```bash

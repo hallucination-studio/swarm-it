@@ -14,6 +14,7 @@ import {
   runSkillsCli,
   runStartCli,
   runStatusCli,
+  runUiCli,
 } from "../src/index.js";
 
 function captureStream() {
@@ -206,7 +207,24 @@ describe("Agent Skills & Setup CLI (dsh / codex / anti / agents)", () => {
       }),
     ).toBe(0);
     const docJson = JSON.parse(outDoc.read());
+    expect(docJson.desktop).toBeUndefined();
     expect(docJson.skills.every((s: { installed: boolean }) => s.installed)).toBe(true);
+
+    // UI command opens local Web Console directly (no desktop binary field)
+    const outUi = captureStream();
+    expect(
+      await runUiCli({
+        args: ["--daemon", "http://127.0.0.1:4318", "--no-open", "--json"],
+        env,
+        stdout: outUi.stream,
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, version: "0.2.0", uptimeMs: 10 }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+      }),
+    ).toBe(0);
+    const uiJson = JSON.parse(outUi.read());
+    expect(uiJson).toEqual({ url: "http://127.0.0.1:4318", launched: "none" });
 
     // Uninstall single target
     const outRm = captureStream();
