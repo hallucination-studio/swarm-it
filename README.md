@@ -4,7 +4,7 @@
 
 Runs are **triggered from the command line or via Agent Skills** (`dsh`, `codex`, `anti`), while **Desktop & Web Console** attach to the same shared SQLite store (`~/.swarm-it/local.sqlite` + `~/.swarm-it/daemon.json`) to inspect live and historical runs, AND-OR trees, proposals, terminal replays, and verified branch diffs.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the AND-OR Frontier specification and [`skills/swarm-it/SKILL.md`](skills/swarm-it/SKILL.md) for the Agent Skill specification.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the AND-OR Frontier specification, [`skills/swarm-it/SKILL.md`](skills/swarm-it/SKILL.md) for the Agent Skill specification, and [`skills/swarm-it/references/requirement-template.md`](skills/swarm-it/references/requirement-template.md) for the open-ended Outcome Brief template.
 
 ---
 
@@ -33,22 +33,22 @@ Once `setup` completes, you can trigger `swarm-it` either **directly in your ter
 All CLI commands auto-connect to (or auto-start) the shared background daemon on `http://127.0.0.1:4318`:
 
 ```sh
-# 1. Trigger a parallel AND contract-fission build, wait for Oracle pass, and patch workspace:
+# 1. Recommended: pass an open-ended Outcome Brief (copied from skills/swarm-it/references/requirement-template.md)
+#    Default mode (-m auto) lets Gate 0 pick SINGLE_DIRECT / TEAM_OR / TEAM_AND without pre-baking a patch:
 swarm-it start \
-  -m and \
+  -m auto \
   -v "pnpm test" \
-  --wait \
-  --apply \
-  "Freeze shared interfaces and refactor auth + telemetry slices in parallel"
+  --requirement-file /tmp/swarm-req.md \
+  --wait
 
-# 2. Trigger an OR competing-hypotheses tournament across heterogeneous CLIs:
+# 2. Trigger an OR competing-hypotheses tournament across heterogeneous CLIs (review diff before apply):
 swarm-it start \
   -m or \
   -k 3 \
   --workers codex,agy,dsh \
   -v "pnpm test" \
   --wait \
-  "Benchmark and select the highest-throughput lock-free cache design"
+  "Maximize cache throughput and simplify the hot path without breaking existing contracts"
 
 # 3. Inspect historical & live records (shared with Desktop app):
 swarm-it list                  # List recorded runs (--here filters current repo)
@@ -74,7 +74,7 @@ swarm-it daemon status                 # ensure | start | stop | restart | statu
 
 ## Agent Skills Integration (`dsh` · `codex` · `anti`)
 
-`swarm-it skills install` (and `swarm-it setup`) installs [`skills/swarm-it/SKILL.md`](skills/swarm-it/SKILL.md) + `scripts/bootstrap.sh` into:
+`swarm-it skills install` (and `swarm-it setup`) installs [`skills/swarm-it/SKILL.md`](skills/swarm-it/SKILL.md), [`references/requirement-template.md`](skills/swarm-it/references/requirement-template.md), [`references/cli-playbook.md`](skills/swarm-it/references/cli-playbook.md), and `scripts/bootstrap.sh` into:
 
 | Host Agent | Skill Installation Path | Project-Scoped (`--project`) |
 | --- | --- | --- |
@@ -82,6 +82,12 @@ swarm-it daemon status                 # ensure | start | stop | restart | statu
 | **Codex CLI (`codex`)** | `~/.codex/skills/swarm-it/SKILL.md` | `<repo>/.codex/skills/swarm-it/SKILL.md` |
 | **Antigravity (`anti` / `agy`)** | `~/.gemini/config/skills/swarm-it/SKILL.md` | `<repo>/.agents/skills/swarm-it/SKILL.md` |
 | **Universal `.agents`** | `~/.agents/skills/swarm-it/SKILL.md` | `<repo>/.agents/skills/swarm-it/SKILL.md` |
+
+> Tip: Use `--target <dsh|codex|anti|agents>` with `swarm-it setup` or `swarm-it skills install` if you only want the skill installed for specific host agents.
+
+### Open-Ended Requirement Template
+
+When invoking `swarm-it` from another agent (or writing a brief yourself), start from [`skills/swarm-it/references/requirement-template.md`](skills/swarm-it/references/requirement-template.md): pass the **goal, raw evidence, hard invariants, and objective `-v` Oracle command** — avoid pre-prescribing file lists, line numbers, or step-by-step patches so Gate 0, `OR` contenders, and `FISSION` can explore from first principles.
 
 ---
 

@@ -1,41 +1,58 @@
 ---
 name: swarm-it
 description: >-
-  Install, bootstrap, and run swarm-it — the CLI-first AND-OR Frontier multi-agent
-  engine with stateless pulses, frozen contracts, deterministic external Oracles,
+  Install, bootstrap, and invoke swarm-it — the CLI-first AND-OR Frontier multi-agent
+  engine with stateless pulses, heterogeneous CLIs, deterministic external Oracles,
   and Desktop run-history observability. Activate when the user asks to install,
-  configure, or use swarm-it (from dsh, codex, or anti/agy), run parallel OR
-  tournaments or AND contract-fission builds, inspect run history/diffs, or apply
-  verified branches.
+  configure, or run swarm-it, delegate open-ended engineering/optimization/debugging
+  tasks to parallel OR tournaments or AND contract-fission builds, inspect run
+  history/diffs, or apply verified branches.
 ---
 
-# `swarm-it` Skill — From Installation to Parallel Frontier Execution
+# `swarm-it` Skill — Open-Ended Frontier Delegation
 
-`swarm-it` orchestrates heterogeneous coding CLIs (`dsh`, `codex`, `agy`, `pi`) as **stateless ephemeral pulses** over an **AND-OR Frontier Graph**, verified by **External Deterministic Oracles** and persisted to `~/.swarm-it/local.sqlite` so **Desktop / Web Console** can inspect every live and historical record.
+`swarm-it` orchestrates heterogeneous coding CLIs (`dsh`, `codex`, `agy`, `pi`) as **stateless ephemeral pulses** over an **AND-OR Frontier Graph**, verified by **External Deterministic Oracles** and persisted to `~/.swarm-it/local.sqlite` for **Desktop / Web Console** inspection.
 
 **Never call `--help` speculatively** — every flag below is pre-verified.
 
 ---
 
-## 1. Zero-to-One Installation & Self-Bootstrap (Run Automatically If Needed)
+## 0. Anti-Anchoring Rule (Read Before Every `swarm-it start`)
 
-Whenever `command -v swarm-it` fails or `swarm-it doctor --json` reports the daemon/CLI is unconfigured, bootstrap automatically without asking the user to run manual steps:
+**Pass open-ended Outcome Briefs — NEVER preset answers.**
+
+External coding agents often weaken `swarm-it` by reading dozens of files first, deciding a single architecture/patch in advance, and handing `swarm-it` a rigid line-by-line edit checklist. That wastes upfront tokens, defeats Gate 0, and collapses `OR` tournaments into duplicate workers implementing the same pre-baked guess.
+
+**Before calling `swarm-it start`:**
+- **DO**:
+  - Confirm repo path (`-C`), grab raw observed facts/logs/repro/issue links, and find the repo's real deterministic check/test command (`-v`).
+  - Preserve the user's actual intent and **only** the hard invariants / exclusions the user explicitly cares about.
+  - Draft multi-line briefs with [`references/requirement-template.md`](./references/requirement-template.md) and pass them via `--requirement-file <path>`.
+  - Let `swarm-it` run **heterogeneously** (omit `--cli` unless the user asks to pin one).
+- **DO NOT**:
+  - Pre-solve the task or do deep serial code reading before launching `swarm-it`.
+  - Inject speculative file lists, line numbers, helper names, or `"only edit X"` restrictions that the user did not mandate.
+  - Add artificial metric targets (e.g. arbitrary LOC reduction quotas) unless explicitly requested.
+  - Force `-m and` on brownfield, design, simplification, or debugging tasks just to look parallel — prefer `-m auto` or `-m or`.
+  - Pass `--apply` blindly on open-ended `-m or` / high-impact tasks; review `swarm-it diff [run-id] --stat` first (use `--apply` only when the user explicitly asked for auto-patching and `-v` is a strong Oracle).
+
+---
+
+## 1. Zero-to-One Setup (Only When Missing)
+
+If `command -v swarm-it` fails or `swarm-it doctor --json` shows the daemon/CLI is unconfigured:
 
 ```bash
-# Option A: If swarm-it is already on PATH, ensure daemon + skills + binaries in 1 command:
-swarm-it setup
+# Link binaries + start shared daemon (pass --target <dsh|codex|anti|agents> to avoid installing unwanted host skills):
+swarm-it setup --target anti
 
-# Option B: Bootstrap directly from a local checkout or freshly cloned repo:
-bash "<SKILL_DIR>/scripts/bootstrap.sh"
+# Or bootstrap directly from a local checkout:
+bash "<SKILL_DIR>/scripts/bootstrap.sh" --target anti
 ```
 
-What `swarm-it setup` / `bootstrap.sh` guarantees idempotently:
-1. Builds `@swarm-it/{protocol,shim,web,daemon}` if `dist/` is missing.
-2. Links `swarm-it` and `swarm-it-daemon` into `~/.local/bin` (on `PATH`).
-3. Installs/syncs this `swarm-it` skill across **`dsh`** (`~/.dsh/skills/swarm-it`), **`codex`** (`~/.codex/skills/swarm-it`), **`anti` / Antigravity** (`~/.gemini/config/skills/swarm-it`), and universal **`~/.agents/skills/swarm-it`**.
-4. Starts the persistent background daemon on `http://127.0.0.1:4318` backed by `~/.swarm-it/local.sqlite` (`~/.swarm-it/daemon.json`), shared seamlessly with the **swarm-it Desktop** app.
+> Note: Plain `swarm-it setup` (without `--target`) installs skills to **all** targets (`dsh`, `codex`, `anti`, `agents`). Always pass `--target` if the user only keeps specific host skills.
 
-Verify readiness anytime with:
+Verify readiness:
 
 ```bash
 swarm-it doctor --json
@@ -43,95 +60,103 @@ swarm-it doctor --json
 
 ---
 
-## 2. Choosing the Right Execution Mode (`--mode`)
+## 2. Mode Selection (Default to Open Exploration)
 
-| Task Profile | Flag | Execution Physics |
+| Task Profile | Flag | Why |
 | :--- | :--- | :--- |
-| **Auto Triage (Default)** | `-m auto` | Gate 0 estimates decomposability $\hat{\lambda}$ and picks `DIRECT_LEAF`, `FISSION_AND`, or `EXPLORE_OR`. |
-| **Multi-Module Feature / Refactor** | `-m and` | Compiles a frozen interface contract ($t_0 < 30\text{s}$), bursts into disjoint `allowedPaths` slices in isolated Git worktrees, merges bottom-up, and runs the external Oracle. |
-| **Architecture Trade-off / Hard Bug / Perf Optimization** | `-m or` | Fans out $K$ blind competing contenders across orthogonal lenses (and heterogeneous CLIs when installed), benchmarks via external Oracle, archives losers to the Falsification Ledger, and crowns the verified winner. |
-| **Focused Single-Slice Task** | `-m leaf` | Runs one isolated worktree pulse gated by external Oracle + Loop Circuit Breaker (auto-escalates `LEAF -> OR` if stuck). |
+| **Default / mixed / unclear scope** | `-m auto` (or omit `-m`) | Gate 0 scans repo footprint and picks `SINGLE_DIRECT`, `TEAM_OR`, or `TEAM_AND`. |
+| **Open-ended refactor, simplification, architecture, hard bug, perf** | `-m or` | Fans out `K` blind competing contenders across orthogonal lenses & CLIs; external Oracle + cross-testing picks the strongest design. |
+| **Multi-module / skeleton build with clear subsystem scope** | `-m and` | Compiles a frozen interface contract (`t0`), splits disjoint slices in parallel worktrees, merges bottom-up, and runs the integration Oracle. |
+| **Tiny single-slice task** | `-m leaf` | Runs one isolated worktree pulse gated by external Oracle + Loop Circuit Breaker (auto-escalates `LEAF -> OR` if stuck). |
 
-> **Dirty Working Trees Supported**: `swarm-it` automatically snapshots uncommitted working-tree edits via an isolated `GIT_INDEX_FILE` (`swarm-base/<run>`) without touching your `.git/index` or `HEAD`, and `swarm-it apply` patches only the verified run delta back onto your workspace.
+> **Dirty Working Trees Supported**: Uncommitted edits are snapshotted via an isolated `GIT_INDEX_FILE` (`swarm-base/<run>`) without mutating `.git/index` or `HEAD`.
 
 ---
 
-## 3. Standard CLI Workflow (Trigger -> Verify -> Apply -> View Records)
+## 3. Standard CLI Workflow (Open Brief → Oracle → Review → Apply)
 
-### A. Trigger a Frontier Run from CLI (Auto-Starts Daemon)
+### A. Launch a Run (Recommended: `--requirement-file`)
 
-For agent-driven execution inside `dsh`, `codex`, or `anti`, pass `--wait` (and `--apply` if you want verified changes applied automatically once the external Oracle exits `0`):
+1. Write a concise Outcome Brief to `/tmp/swarm-req.md` using [`references/requirement-template.md`](./references/requirement-template.md).
+2. Run (auto-starts daemon if stopped):
 
 ```bash
 swarm-it start \
   -C /absolute/path/to/repo \
-  -t "Short run title" \
-  -m and \
+  -t "Short outcome-oriented title" \
+  -m auto \
   -v "pnpm test" \
-  -n 4 \
+  --requirement-file /tmp/swarm-req.md \
   --wait \
-  --apply \
-  --json \
-  "Clear requirement with exact target modules, invariants, and acceptance criteria"
+  --json
 ```
 
-Useful flags:
-- `--requirement-file <path>`: Pass a detailed multi-line specification file cleanly without shell escaping issues.
-- `--cli <dsh|codex|agy|pi>` / `--workers codex,agy,dsh`: Pin primary or heterogeneous worker CLIs.
-- `-k, --candidates <2..6>`: Number of parallel contenders in `-m or` mode (default `3`).
-- `--human-approval`: Pause `OR` adjudication so the user can pick the winner in Desktop UI or via `swarm-it adjudicate`.
-
-### B. Inspect Records, Status, Logs, and Diffs
-
-All commands auto-select the **latest run for the current repository** when `[run-id]` is omitted, and accept 8-character ID prefixes:
+For explicit open-ended design / optimization / root-cause tournaments:
 
 ```bash
-# List run history (shared with Desktop app)
-swarm-it list                  # or: swarm-it list --here --json
-
-# Inspect full AND-OR Frontier tree, proposals, Falsification Ledger, and Oracle results
-swarm-it status [run-id]       # add --json for structured output
-
-# Stream live events on an active background run
-swarm-it watch [run-id]
-
-# Read pulse terminal output & recent events
-swarm-it logs [run-id] [--member <member-id-or-name>]
-
-# Review unified Git diff or file stats of the verified integration branch
-swarm-it diff [run-id] --stat
-swarm-it diff [run-id]
-
-# Apply verified integration branch / patch onto workspace (if not already run with --apply)
-swarm-it apply [run-id]
-
-# Cancel a running session
-swarm-it cancel [run-id]
+swarm-it start \
+  -C /absolute/path/to/repo \
+  -t "Open-ended optimization / root-cause title" \
+  -m or \
+  -k 3 \
+  -v "pnpm test" \
+  --requirement-file /tmp/swarm-req.md \
+  --wait \
+  --json
 ```
 
-### C. Open Desktop / Visual Record Console
+Key verified flags:
+- `-r, --requirement <text>` / positional / `-` (stdin) / `--requirement-file <path>`
+- `-m, --mode <auto|or|and|leaf>` (default: `auto` via Gate 0)
+- `-k, --candidates <n>`: OR contenders (default: `3`)
+- `-n, --concurrency <n>`: Max parallel pulses (default: `4`)
+- `-v, --verify-cmd <command>`: Fast, deterministic external Oracle command
+- `--cli <codex|agy|dsh|pi|generic>` / `--workers <c1,c2,...>`: Optional override (omit by default for heterogeneous diversity)
+- `--max-tools <n>`: Tool-call budget per pulse (default: `60`)
+- `--no-hedging`: Disable speculative straggler hedging
+- `--human-approval`: Pause OR adjudication at `AWAITING_HUMAN` for selection in Desktop UI or `swarm-it adjudicate`
+- `-w, --wait, --watch`: Stream progress until completion / `AWAITING_HUMAN`
+- `--apply`: Auto-apply verified branch when `COMPLETED` (implies `--wait`; use only when explicitly desired)
+- `--timeout-sec <sec>`: Wait timeout (default: `1800`)
 
-Desktop and CLI share `~/.swarm-it/local.sqlite` and `~/.swarm-it/daemon.json` automatically:
+### B. Inspect Results, Diffs & Logs (Before Applying)
+
+Omitting `[run-id]` targets the latest run for the current repository; 8-char prefixes work too:
+
+```bash
+swarm-it list                          # or: swarm-it list --here --json
+swarm-it status [run-id]               # Frontier tree, proposals, Falsification Ledger, Oracle (--json supported)
+swarm-it watch [run-id]                # Follow live events on an active background run
+swarm-it logs [run-id] [--member <id-or-name>]
+swarm-it diff [run-id] --stat          # Review changed files before touching workspace
+swarm-it diff [run-id]                 # Review full unified diff
+swarm-it apply [run-id]                # Apply verified branch / 3-way patch onto workspace
+swarm-it cancel [run-id]               # Cancel an active run
+```
+
+When `--human-approval` pauses an `OR` node at `AWAITING_HUMAN`:
+
+```bash
+swarm-it adjudicate --run-id <run-id> --node-id <or-node-id> --winner <proposal-id> --rationale "<evidence>"
+```
+
+### C. Open Desktop / Web Record Observatory
 
 ```bash
 swarm-it ui
 ```
 
-(`swarm-it ui` launches the native Tauri Desktop app if built/installed and attaches it to the active daemon, or opens `http://127.0.0.1:4318` in the browser.)
+(Shares `~/.swarm-it/local.sqlite` and `~/.swarm-it/daemon.json` automatically; falls back to `http://127.0.0.1:4318` in browser if no Desktop binary exists.)
 
 ---
 
-## 4. Managing Skills & Daemon Lifecycle
+## 4. Skills & Daemon Management
 
 ```bash
-# Install/sync skills across dsh, codex, anti, and .agents
-swarm-it skills install --target all
 swarm-it skills status
-
-# Manage persistent background daemon explicitly if needed
-swarm-it daemon status
-swarm-it daemon restart
-swarm-it daemon stop
+swarm-it skills install --target anti            # dsh | codex | anti | agents | all (supports --project)
+swarm-it skills uninstall --target codex,dsh,agents
+swarm-it daemon status                           # ensure | start | stop | restart | status
 ```
 
-See [references/cli-playbook.md](./references/cli-playbook.md) for advanced multi-wave and custom-contract recipes.
+See [`references/requirement-template.md`](./references/requirement-template.md) for the copy-pasteable Outcome Brief template and [`references/cli-playbook.md`](./references/cli-playbook.md) for workflow recipes.
