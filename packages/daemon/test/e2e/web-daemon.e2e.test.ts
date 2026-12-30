@@ -3,12 +3,11 @@ import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { RunListResponseSchema } from "@swarm-it/protocol";
 import {
-  desktopTauriConfPath,
   startBuiltDaemon,
   stopChild,
   waitFor,
@@ -143,7 +142,7 @@ class CdpClient {
   }
 }
 
-describe("Web UI (127.0.0.1:4318) & Desktop Consistency E2E", () => {
+describe("Web Console (127.0.0.1:4318) E2E", () => {
   const tempRoot = mkdtempSync(join(tmpdir(), "swarm-web-4318-e2e-"));
   let daemon: StartedDaemon | undefined;
   let cdp: CdpClient | undefined;
@@ -154,22 +153,15 @@ describe("Web UI (127.0.0.1:4318) & Desktop Consistency E2E", () => {
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it("renders non-blank Web UI on http://127.0.0.1:4318/ without --static-dir, accepts UI requirements, live-updates from webhooks, and matches Desktop frontendDist", async () => {
+  it("renders non-blank Web Console on http://127.0.0.1:4318/ without --static-dir, accepts UI requirements, and live-updates from webhooks", async () => {
     const chromeBin = process.env.CHROME_BIN ?? DEFAULT_CHROME_BIN;
     expect(existsSync(chromeBin), `Headless Chrome binary not found at ${chromeBin}`).toBe(true);
     expect(existsSync(join(webDistDir, "index.html")), `Built web dist missing at ${webDistDir}`).toBe(true);
 
-    // 1. Desktop consistency check: apps/desktop/src-tauri/tauri.conf.json -> apps/web/dist
-    const tauriConf = JSON.parse(readFileSync(desktopTauriConfPath, "utf8")) as {
-      build?: { frontendDist?: string };
-    };
-    expect(tauriConf.build?.frontendDist).toBe("../../web/dist");
-    const resolvedDesktopDist = resolve(dirname(desktopTauriConfPath), tauriConf.build!.frontendDist!);
-    expect(resolvedDesktopDist).toBe(webDistDir);
     const builtIndexHtml = readFileSync(join(webDistDir, "index.html"), "utf8");
     expect(builtIndexHtml).toContain('<div id="root"></div>');
 
-    // 2. Ensure :4318 is free and start built daemon WITHOUT --static-dir to verify auto-detection
+    // Ensure :4318 is free and start built daemon WITHOUT --static-dir to verify auto-detection
     await assertPortFree(4318);
     const dbPath = join(tempRoot, "daemon-4318.sqlite");
     daemon = await startBuiltDaemon({ dbPath, port: 4318 });

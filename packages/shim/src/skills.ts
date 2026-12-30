@@ -22,7 +22,6 @@ import {
   readDaemonStateFile,
   resolveDaemonEntryPath,
   resolveDefaultDbPath,
-  resolveDesktopExecutable,
   resolveRepoRoot,
 } from "./daemon-control.js";
 
@@ -310,7 +309,7 @@ export async function runSkillsCli(options: {
 export const SETUP_USAGE = `Usage: swarm-it setup [options]
 
 Links swarm-it CLI binaries into ~/.local/bin, installs Agent Skills for dsh, codex, anti, and .agents,
-and starts the shared persistent background daemon (~/.swarm-it/local.sqlite) for CLI & Desktop.
+and starts the persistent background daemon (~/.swarm-it/local.sqlite).
 
 Options:
   --target <list>    Skill targets: all | dsh | codex | anti | agents (default: all)
@@ -381,7 +380,7 @@ export async function runSetupCli(options: {
       }
       stdout.write(`Installed swarm-it skill to ${skills.length} target(s): ${skills.map(s => s.target).join(", ")}\n`);
       if (daemonUrl) {
-        stdout.write(`Shared Daemon & Desktop Store ready at ${daemonUrl} (DB: ${dbPath})\n`);
+        stdout.write(`Local daemon ready at ${daemonUrl} (DB: ${dbPath})\n`);
       }
       const activeClis = Object.entries(clis)
         .filter(([k, v]) => k !== "generic" && Boolean(v))
@@ -453,7 +452,6 @@ export async function runDoctorCli(options: {
 
     const clis = detectInstalledClis(env);
     const skills = resolveSkillTargetLocations({ env });
-    const desktopBinary = resolveDesktopExecutable();
 
     const report = {
       ok: Boolean(health) || Boolean(resolveDaemonEntryPath(env)),
@@ -471,10 +469,6 @@ export async function runDoctorCli(options: {
         bytes: dbBytes,
         recordedRuns,
       },
-      desktop: {
-        binary: desktopBinary,
-        ready: Boolean(desktopBinary),
-      },
       clis,
       skills,
     };
@@ -489,9 +483,7 @@ export async function runDoctorCli(options: {
       stdout.write(
         `  Storage: ${dbPath} (${dbExists ? `${Math.round(dbBytes / 1024)} KB, ${recordedRuns} run(s)` : "will initialize on first run"})\n`,
       );
-      stdout.write(
-        `  Desktop: ${desktopBinary ? `READY (${desktopBinary})` : "Web Console fallback via http://127.0.0.1:4318"}\n`,
-      );
+      stdout.write(`  Web UI:  ${daemonUrl} (optional local observer)\n`);
       const cliSummary = (["dsh", "codex", "agy", "pi"] as const)
         .map(k => `${k}=${clis[k] ? "yes" : "no"}`)
         .join("  ");

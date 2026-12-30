@@ -6,11 +6,17 @@ import { expect, it } from "vitest";
 import { SwarmDatabase, WorktreeManager, createDaemonServer } from "../../src/index.js";
 import { codexStub, fixture, gitOptions } from "./fixture.js";
 
-it("serves health and limits CORS to local and desktop clients", async () => {
+it("serves health and limits CORS to local HTTP origins", async () => {
   const { daemon } = fixture();
   for (const origin of [
     "http://localhost:5173",
     "http://127.0.0.1:4318",
+  ]) {
+    const res = await daemon.app.inject({ url: "/api/health", headers: { origin } });
+    expect(res.json()).toEqual({ ok: true, version: "0.2.0", uptimeMs: expect.any(Number) });
+    expect(res.headers["access-control-allow-origin"]).toBe(origin);
+  }
+  for (const origin of [
     "tauri://localhost",
     "http://tauri.localhost",
     "https://tauri.localhost",
@@ -18,7 +24,7 @@ it("serves health and limits CORS to local and desktop clients", async () => {
   ]) {
     const res = await daemon.app.inject({ url: "/api/health", headers: { origin } });
     expect(res.json()).toEqual({ ok: true, version: "0.2.0", uptimeMs: expect.any(Number) });
-    expect(res.headers["access-control-allow-origin"]).toBe(origin.endsWith(".com") ? undefined : origin);
+    expect(res.headers["access-control-allow-origin"]).toBeUndefined();
   }
 });
 

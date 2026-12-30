@@ -188,7 +188,7 @@ async function watchRunUntilStop(options: {
 export const START_USAGE = `Usage: swarm-it start [options] [requirement...]
 
 Triggers an AND-OR Frontier Run from the command line (auto-starting the persistent background daemon
-shared with Desktop at ~/.swarm-it/local.sqlite).
+at ~/.swarm-it/local.sqlite).
 
 Options:
   -r, --requirement <text>     Requirement / task description (or positional args, or "-" for stdin)
@@ -204,7 +204,7 @@ Options:
   -v, --verify-cmd <command>   Deterministic external Oracle command (e.g. "pnpm test")
   --max-tools <n>              Max tool calls per pulse before circuit break (default: 60)
   --no-hedging                 Disable speculative straggler hedging
-  --human-approval             Pause OR adjudication for human selection in Desktop / CLI
+  --human-approval             Pause OR adjudication for human selection in CLI / Web Console
   -w, --wait, --watch          Stream live Frontier progress until completion
   --apply                      Auto-apply verified branch onto workspace when COMPLETED (implies --wait)
   --timeout-sec <sec>          Timeout in seconds when waiting (default: 1800)
@@ -320,7 +320,7 @@ export async function runStartCli(options: ControlCliOptions = {}): Promise<numb
     if (!values.json || shouldWait) {
       logStream.write(
         `Started Frontier Run ${created.run.id} [${created.run.mode}] (${created.run.status}) on ${repoPath}\n` +
-          `  View live in Desktop / Web: ${daemonUrl}\n`,
+          `  Web Console: ${daemonUrl}\n`,
       );
     }
 

@@ -3,7 +3,7 @@ name: swarm-it
 description: >-
   Install, bootstrap, and invoke swarm-it — the CLI-first AND-OR Frontier multi-agent
   engine with stateless pulses, heterogeneous CLIs, deterministic external Oracles,
-  and Desktop run-history observability. Activate when the user asks to install,
+  and an optional local Web Console. Activate when the user asks to install,
   configure, or run swarm-it, delegate open-ended engineering/optimization/debugging
   tasks to parallel OR tournaments or AND contract-fission builds, inspect run
   history/diffs, or apply verified branches.
@@ -11,7 +11,7 @@ description: >-
 
 # `swarm-it` Skill — Open-Ended Frontier Delegation
 
-`swarm-it` orchestrates heterogeneous coding CLIs (`dsh`, `codex`, `agy`, `pi`) as **stateless ephemeral pulses** over an **AND-OR Frontier Graph**, verified by **External Deterministic Oracles** and persisted to `~/.swarm-it/local.sqlite` for **Desktop / Web Console** inspection.
+`swarm-it` orchestrates heterogeneous coding CLIs (`codex`, `agy`, `dsh`, `pi`) as **stateless ephemeral pulses** over an **AND-OR Frontier Graph**, verified by **External Deterministic Oracles** and persisted to `~/.swarm-it/local.sqlite` for CLI and optional **Web Console** (`http://127.0.0.1:4318`) inspection.
 
 **Never call `--help` speculatively** — every flag below is pre-verified.
 
@@ -114,7 +114,7 @@ Key verified flags:
 - `--cli <codex|agy|dsh|pi|generic>` / `--workers <c1,c2,...>`: Optional override (omit by default for heterogeneous diversity)
 - `--max-tools <n>`: Tool-call budget per pulse (default: `60`)
 - `--no-hedging`: Disable speculative straggler hedging
-- `--human-approval`: Pause OR adjudication at `AWAITING_HUMAN` for selection in Desktop UI or `swarm-it adjudicate`
+- `--human-approval`: Pause OR adjudication at `AWAITING_HUMAN` for selection in Web Console or `swarm-it adjudicate`
 - `-w, --wait, --watch`: Stream progress until completion / `AWAITING_HUMAN`
 - `--apply`: Auto-apply verified branch when `COMPLETED` (implies `--wait`; use only when explicitly desired)
 - `--timeout-sec <sec>`: Wait timeout (default: `1800`)
@@ -140,13 +140,13 @@ When `--human-approval` pauses an `OR` node at `AWAITING_HUMAN`:
 swarm-it adjudicate --run-id <run-id> --node-id <or-node-id> --winner <proposal-id> --rationale "<evidence>"
 ```
 
-### C. Open Desktop / Web Record Observatory
+### C. Open Optional Web Console
 
 ```bash
 swarm-it ui
 ```
 
-(Shares `~/.swarm-it/local.sqlite` and `~/.swarm-it/daemon.json` automatically; falls back to `http://127.0.0.1:4318` in browser if no Desktop binary exists.)
+(Ensures the local daemon is running and opens `http://127.0.0.1:4318` in your default browser; pass `--no-open` to print the URL without opening a browser.)
 
 ---
 

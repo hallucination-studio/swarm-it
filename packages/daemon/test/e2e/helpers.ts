@@ -8,7 +8,6 @@ export const repoRoot = resolve(import.meta.dirname, "../../../..");
 export const daemonCliPath = join(repoRoot, "packages/daemon/dist/cli.js");
 export const shimCliPath = join(repoRoot, "packages/shim/dist/cli.js");
 export const webDistDir = join(repoRoot, "apps/web/dist");
-export const desktopTauriConfPath = join(repoRoot, "apps/desktop/src-tauri/tauri.conf.json");
 
 export async function waitFor<T>(
   predicate: () => Promise<T | undefined | false | null> | T | undefined | false | null,
