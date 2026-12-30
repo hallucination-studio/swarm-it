@@ -116,6 +116,7 @@ Key verified flags:
 - `--no-hedging`: Disable speculative straggler hedging
 - `--human-approval`: Pause OR adjudication at `AWAITING_HUMAN` for selection in Web Console or `swarm-it adjudicate`
 - `-w, --wait, --watch`: Stream progress until completion / `AWAITING_HUMAN`
+- `--json`: Emit compact agent-friendly summary JSON (`run`, `winner`, `oracle`, `changedFiles`, `proposals`, `nodes`, `nextSteps`) — pass `--full` only when you need the raw `RunDetailResponse`
 - `--apply`: Auto-apply verified branch when `COMPLETED` (implies `--wait`; use only when explicitly desired)
 - `--timeout-sec <sec>`: Wait timeout (default: `1800`)
 

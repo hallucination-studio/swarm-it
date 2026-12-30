@@ -23,6 +23,7 @@ import {
 } from "@swarm-it/protocol";
 import { ensureDaemonRunning } from "./daemon-control.js";
 import { readStdinWithLimit } from "./hook.js";
+import { buildCompactRunSummary, formatDurationSec, formatNextStepsText } from "./summary.js";
 
 export interface ControlCliOptions {
   args?: string[];
@@ -55,13 +56,6 @@ function formatAge(iso: string): string {
   if (deltaSec < 3600) return `${Math.floor(deltaSec / 60)}m ago`;
   if (deltaSec < 86400) return `${Math.floor(deltaSec / 3600)}h ago`;
   return `${Math.floor(deltaSec / 86400)}d ago`;
-}
-
-function formatDurationSec(run: TeamRun): string {
-  const end = run.completedAt ? Date.parse(run.completedAt) : Date.now();
-  const sec = Math.max(0, (end - Date.parse(run.createdAt)) / 1000);
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  return `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`;
 }
 
 async function fetchJson<T>(
@@ -209,7 +203,8 @@ Options:
   --apply                      Auto-apply verified branch onto workspace when COMPLETED (implies --wait)
   --timeout-sec <sec>          Timeout in seconds when waiting (default: 1800)
   --daemon <url>               Explicit daemon URL
-  --json                       Emit structured JSON output
+  --json                       Emit compact agent-friendly JSON output
+  --full                       With --json, emit the full raw RunDetailResponse payload
   -h, --help                   Show this help message`;
 
 export async function runStartCli(options: ControlCliOptions = {}): Promise<number> {
@@ -248,6 +243,7 @@ export async function runStartCli(options: ControlCliOptions = {}): Promise<numb
         "timeout-sec": { type: "string" },
         daemon: { type: "string" },
         json: { type: "boolean" },
+        full: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       allowPositionals: true,
@@ -354,10 +350,10 @@ export async function runStartCli(options: ControlCliOptions = {}): Promise<numb
       logStream.write(`  [apply] ${applyResult.message}\n`);
     }
 
+    const compact = buildCompactRunSummary(finalDetail, { daemonUrl, applyResult });
     if (values.json) {
-      stdout.write(
-        `${JSON.stringify(
-          {
+      const payload = values.full
+        ? {
             daemonUrl,
             run: finalDetail.run,
             nodes: finalDetail.nodes,
@@ -365,11 +361,9 @@ export async function runStartCli(options: ControlCliOptions = {}): Promise<numb
             ledger: finalDetail.ledger,
             insights: finalDetail.insights,
             ...(applyResult ? { applyResult } : {}),
-          },
-          null,
-          2,
-        )}\n`,
-      );
+          }
+        : compact;
+      stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     } else {
       stdout.write(
         `Run ${finalDetail.run.id.slice(0, 8)} finished: ${finalDetail.run.status} in ${formatDurationSec(finalDetail.run)}` +
@@ -378,6 +372,7 @@ export async function runStartCli(options: ControlCliOptions = {}): Promise<numb
       if (finalDetail.run.summary) {
         stdout.write(`Summary: ${finalDetail.run.summary}\n`);
       }
+      stdout.write(formatNextStepsText(compact));
     }
 
     if (finalDetail.run.status === "COMPLETED" || finalDetail.run.status === "AWAITING_HUMAN") {
@@ -475,7 +470,7 @@ export async function runListCli(options: ControlCliOptions = {}): Promise<numbe
   }
 }
 
-export const STATUS_USAGE = `Usage: swarm-it status [run-id] [--daemon <url>] [--json]`;
+export const STATUS_USAGE = `Usage: swarm-it status [run-id] [--daemon <url>] [--json [--full]]`;
 
 function renderNodeTree(nodes: FrontierNode[], stdout: NodeJS.WritableStream): void {
   for (const n of nodes) {
@@ -503,6 +498,7 @@ export async function runStatusCli(options: ControlCliOptions = {}): Promise<num
       options: {
         daemon: { type: "string" },
         json: { type: "boolean" },
+        full: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       allowPositionals: true,
@@ -523,8 +519,9 @@ export async function runStatusCli(options: ControlCliOptions = {}): Promise<num
       RunDetailResponseSchema,
     );
 
+    const compact = buildCompactRunSummary(detail, { daemonUrl });
     if (values.json) {
-      stdout.write(`${JSON.stringify(detail, null, 2)}\n`);
+      stdout.write(`${JSON.stringify(values.full ? detail : compact, null, 2)}\n`);
       return 0;
     }
 
@@ -572,6 +569,7 @@ export async function runStatusCli(options: ControlCliOptions = {}): Promise<num
         );
       }
     }
+    stdout.write(formatNextStepsText(compact));
     return 0;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -580,7 +578,7 @@ export async function runStatusCli(options: ControlCliOptions = {}): Promise<num
   }
 }
 
-export const WATCH_USAGE = `Usage: swarm-it watch [run-id] [--timeout-sec <sec>] [--daemon <url>] [--json]`;
+export const WATCH_USAGE = `Usage: swarm-it watch [run-id] [--timeout-sec <sec>] [--daemon <url>] [--json [--full]]`;
 
 export async function runWatchCli(options: ControlCliOptions = {}): Promise<number> {
   const {
@@ -600,6 +598,7 @@ export async function runWatchCli(options: ControlCliOptions = {}): Promise<numb
         "timeout-sec": { type: "string" },
         daemon: { type: "string" },
         json: { type: "boolean" },
+        full: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       allowPositionals: true,
@@ -623,10 +622,12 @@ export async function runWatchCli(options: ControlCliOptions = {}): Promise<numb
       pollIntervalMs,
     });
 
+    const compact = buildCompactRunSummary(detail, { daemonUrl });
     if (values.json) {
-      stdout.write(`${JSON.stringify(detail, null, 2)}\n`);
+      stdout.write(`${JSON.stringify(values.full ? detail : compact, null, 2)}\n`);
     } else {
       stdout.write(`Run ${detail.run.id.slice(0, 8)} settled: ${detail.run.status}\n`);
+      stdout.write(formatNextStepsText(compact));
     }
     return detail.run.status === "FAILED" || detail.run.status === "CANCELLED" ? 1 : 0;
   } catch (error) {
