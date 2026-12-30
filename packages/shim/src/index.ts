@@ -18,4 +18,5 @@ export * from "./emit.js";
 export * from "./frontier.js";
 export * from "./daemon-control.js";
 export * from "./control.js";
+export * from "./summary.js";
 export * from "./skills.js";

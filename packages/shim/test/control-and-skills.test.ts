@@ -395,6 +395,11 @@ describe("Control Plane CLI (start, list, status, logs, diff, apply, cancel)", (
     expect(startCode, startErr.read()).toBe(0);
     const startPayload = JSON.parse(startOut.read());
     expect(startPayload.run.status).toBe("COMPLETED");
+    expect(startPayload.run.shortId).toBe("abcd1234");
+    expect(startPayload.run.requirement).toBeUndefined();
+    expect(startPayload.oracle.passed).toBe(true);
+    expect(startPayload.nextSteps.diffStat).toBe("swarm-it diff abcd1234 --stat");
+    expect(startPayload.nextSteps.apply).toBeNull();
     expect(startPayload.applyResult.applied).toBe(true);
     expect(calls[0]?.body).toMatchObject({
       mode: "FISSION_AND",
@@ -413,6 +418,12 @@ describe("Control Plane CLI (start, list, status, logs, diff, apply, cancel)", (
     expect(await runStatusCli({ ...baseOpts, args: ["abcd1234"], stdout: statusOut.stream })).toBe(0);
     expect(statusOut.read()).toContain("Frontier Graph");
     expect(statusOut.read()).toContain("Oracle: PASS (exit 0) | impl-sqlite COMPLETED");
+    expect(statusOut.read()).toContain("swarm-it diff abcd1234 --stat");
+    expect(statusOut.read()).toContain("swarm-it apply abcd1234");
+    const statusFullOut = captureStream();
+    expect(await runStatusCli({ ...baseOpts, args: ["abcd1234", "--json", "--full"], stdout: statusFullOut.stream })).toBe(0);
+    const statusFullJson = JSON.parse(statusFullOut.read());
+    expect(statusFullJson.run.requirement).toBe("Add statement cache and index");
     run.completedNodes = 1;
     const partial = captureStream();
     expect(await runStatusCli({ ...baseOpts, args: ["abcd1234"], stdout: partial.stream })).toBe(0);

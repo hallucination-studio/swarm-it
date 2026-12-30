@@ -392,4 +392,61 @@ describe("Frontier transition DTOs & WebSocket events", () => {
       expect(protocol.WsEventEnvelopeSchema.parse(env)).toEqual(env);
     }
   });
+
+  it("validates CompactRunResultSchema for agent-facing CLI output", () => {
+    const parsed = protocol.CompactRunResultSchema.parse({
+      daemonUrl: "http://127.0.0.1:4318",
+      run: {
+        id: runId,
+        shortId: runId.slice(0, 8),
+        title: run.title,
+        status: run.status,
+        mode: run.mode,
+        progressPct: 100,
+        durationMs: 12000,
+        repoPath: run.repoPath,
+        baseBranch: run.baseBranch,
+        integrationBranch: run.integrationBranch,
+        verifyCommand: run.verifyCommand,
+        summary: run.summary,
+        completedNodes: 1,
+        totalNodes: 1,
+        totalMemberCount: 1,
+        totalTokens: 150,
+      },
+      winner: null,
+      oracle: {
+        passed: true,
+        exitCode: 0,
+        command: "pnpm test",
+        violatedPaths: [],
+        durationMs: 420,
+        failureTail: "",
+      },
+      changedFiles: ["src/index.ts"],
+      proposals: [],
+      nodes: [],
+      ledgerCount: 0,
+      ledgerRules: [],
+      insights: {
+        peakConcurrentMembers: 1,
+        oraclePassCount: 1,
+        oracleFailCount: 0,
+        circuitBreakCount: 0,
+        autoEscalationCount: 0,
+        recommendations: [],
+      },
+      nextSteps: {
+        status: "swarm-it status run-1",
+        logs: "swarm-it logs run-1",
+        diffStat: "swarm-it diff run-1 --stat",
+        diff: "swarm-it diff run-1",
+        apply: "swarm-it apply run-1",
+        adjudicate: null,
+        ui: "http://127.0.0.1:4318",
+      },
+    });
+    expect(parsed.oracle?.passed).toBe(true);
+    expect(parsed.nextSteps.apply).toBe("swarm-it apply run-1");
+  });
 });

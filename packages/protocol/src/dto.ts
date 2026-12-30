@@ -3,8 +3,12 @@ import {
   CapabilityDomainSchema,
   CliTypeSchema,
   FalsificationSourceSchema,
+  FrontierNodeKindSchema,
+  FrontierNodeStatusSchema,
+  ProposalStatusSchema,
   ReasoningEffortSchema,
   RunModeSchema,
+  RunStatusSchema,
 } from "./enums.js";
 import {
   AgentProfileSchema,
@@ -229,3 +233,100 @@ export const CalibrateRouterResponseSchema = z.object({
   updatedStats: z.array(ModelCapabilityStatSchema),
 });
 export type CalibrateRouterResponse = z.infer<typeof CalibrateRouterResponseSchema>;
+
+export const CompactOracleSummarySchema = z.object({
+  passed: z.boolean(),
+  exitCode: z.number().int(),
+  command: z.string().nullish(),
+  violatedPaths: z.array(z.string()).default([]),
+  durationMs: z.number().min(0).default(0),
+  failureTail: z.string().default(""),
+});
+export type CompactOracleSummary = z.infer<typeof CompactOracleSummarySchema>;
+
+export const CompactProposalSummarySchema = z.object({
+  id: z.string(),
+  status: ProposalStatusSchema,
+  title: z.string(),
+  cliType: CliTypeSchema,
+  lens: z.string().nullish(),
+  couplingScore: z.number().min(0).max(10).nullish(),
+  judgeScore: z.number().min(0).max(100).nullish(),
+  oraclePassed: z.boolean().nullish(),
+  oracleExitCode: z.number().int().nullish(),
+  changedFilesCount: z.number().int().min(0).default(0),
+});
+export type CompactProposalSummary = z.infer<typeof CompactProposalSummarySchema>;
+
+export const CompactNodeSummarySchema = z.object({
+  id: z.string(),
+  kind: FrontierNodeKindSchema,
+  title: z.string(),
+  status: FrontierNodeStatusSchema,
+  branchName: z.string().nullish(),
+  oraclePassed: z.boolean().nullish(),
+  oracleExitCode: z.number().int().nullish(),
+});
+export type CompactNodeSummary = z.infer<typeof CompactNodeSummarySchema>;
+
+export const CompactNextStepsSchema = z.object({
+  status: z.string(),
+  logs: z.string(),
+  diffStat: z.string().nullish(),
+  diff: z.string().nullish(),
+  apply: z.string().nullish(),
+  adjudicate: z.string().nullish(),
+  ui: z.string().nullish(),
+});
+export type CompactNextSteps = z.infer<typeof CompactNextStepsSchema>;
+
+export const CompactRunResultSchema = z.object({
+  daemonUrl: z.string().optional(),
+  run: z.object({
+    id: z.string(),
+    shortId: z.string(),
+    title: z.string(),
+    status: RunStatusSchema,
+    mode: RunModeSchema,
+    progressPct: z.number().min(0).max(100),
+    durationMs: z.number().min(0),
+    repoPath: z.string().nullish(),
+    baseBranch: z.string(),
+    integrationBranch: z.string().nullish(),
+    verifyCommand: z.string().nullish(),
+    summary: z.string().nullish(),
+    completedNodes: z.number().int().min(0),
+    totalNodes: z.number().int().min(0),
+    totalMemberCount: z.number().int().min(0),
+    totalTokens: z.number().int().min(0),
+  }),
+  winner: z
+    .object({
+      id: z.string(),
+      title: z.string(),
+      cliType: CliTypeSchema,
+      lens: z.string().nullish(),
+      couplingScore: z.number().min(0).max(10).nullish(),
+      oraclePassed: z.boolean().nullish(),
+      oracleExitCode: z.number().int().nullish(),
+      changedFiles: z.array(z.string()).default([]),
+    })
+    .nullish(),
+  oracle: CompactOracleSummarySchema.nullish(),
+  changedFiles: z.array(z.string()).default([]),
+  proposals: z.array(CompactProposalSummarySchema).default([]),
+  nodes: z.array(CompactNodeSummarySchema).default([]),
+  ledgerCount: z.number().int().min(0).default(0),
+  ledgerRules: z.array(z.string()).default([]),
+  insights: z.object({
+    peakConcurrentMembers: z.number().int().min(0),
+    oraclePassCount: z.number().int().min(0),
+    oracleFailCount: z.number().int().min(0),
+    circuitBreakCount: z.number().int().min(0),
+    autoEscalationCount: z.number().int().min(0),
+    recommendations: z.array(z.string()).default([]),
+  }),
+  nextSteps: CompactNextStepsSchema,
+  applyResult: ApplyRunResultResponseSchema.optional(),
+});
+export type CompactRunResult = z.infer<typeof CompactRunResultSchema>;

@@ -33,8 +33,8 @@ const usage = `Usage:
     swarm-it daemon <ensure|start|stop|restart|status> [options]
     swarm-it start [options] <requirement...>
     swarm-it list [--here] [--status <status>] [--json]
-    swarm-it status [run-id] [--json]
-    swarm-it watch [run-id] [--json]
+    swarm-it status [run-id] [--json [--full]]
+    swarm-it watch [run-id] [--json [--full]]
     swarm-it logs [run-id] [--member <id-or-name>] [--json]
     swarm-it diff [run-id] [--stat] [--json]
     swarm-it apply [run-id] [--json]
