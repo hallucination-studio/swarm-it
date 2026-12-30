@@ -234,4 +234,13 @@ describe("buildCompactRunSummary", () => {
     expect(compact.nextSteps.adjudicate).toContain("swarm-it adjudicate --run-id");
     expect(compact.nextSteps.apply).toBeNull();
   });
+
+  it("withholds nextSteps.apply for partially completed runs", () => {
+    const detail = makeVerboseDetail();
+    detail.run.completedNodes = 1;
+    detail.run.totalNodes = 2;
+    const compact = buildCompactRunSummary(detail);
+    expect(compact.nextSteps.apply).toBeNull();
+    expect(compact.nextSteps.diffStat).toBe("swarm-it diff f1a71775 --stat");
+  });
 });

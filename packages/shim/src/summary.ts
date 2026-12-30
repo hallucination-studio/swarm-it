@@ -69,6 +69,7 @@ export function buildCompactRunSummary(
       ? nodes.find(n => n.kind === "OR" && n.status === "AWAITING_ADJUDICATION") ?? nodes.find(n => n.kind === "OR") ?? null
       : null;
 
+  const incomplete = run.status === "COMPLETED" && run.completedNodes < run.totalNodes;
   const hasBranch = Boolean(run.integrationBranch || rootNode?.branchName);
   const nextSteps = {
     status: `swarm-it status ${shortId}`,
@@ -76,7 +77,7 @@ export function buildCompactRunSummary(
     diffStat: hasBranch ? `swarm-it diff ${shortId} --stat` : null,
     diff: hasBranch ? `swarm-it diff ${shortId}` : null,
     apply:
-      run.status === "COMPLETED" && hasBranch && !options.applyResult?.applied
+      run.status === "COMPLETED" && !incomplete && hasBranch && !options.applyResult?.applied
         ? `swarm-it apply ${shortId}`
         : null,
     adjudicate: awaitingNode
