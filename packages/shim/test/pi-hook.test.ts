@@ -132,6 +132,133 @@ describe.each([
     expect(onBlock).toHaveBeenCalledWith({ toolName: "write", event, reason: "Webhook failed" });
     await expect(hooks.agent_end({})).rejects.toThrow(/SWARM_WEBHOOK_URL/);
   });
+
+  it("falls back to /api/webhooks/ingest with SWARM_RUN_ID and forwards token usage from tool_result and agent_end", async () => {
+    const { pi, hooks, sendUserMessage } = mockPi();
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ok: true, decision: { action: "allow" } }))
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, decision: { action: "continue", injectMessage: "verify tests" } }),
+      )
+      .mockResolvedValueOnce(Response.json({ ok: true, decision: { action: "allow" } }));
+
+    create({
+      env: {
+        SWARM_DAEMON_URL: "http://127.0.0.1:4318///",
+        SWARM_RUN_ID: "run-pi-1",
+        SWARM_EXTERNAL_MEMBER_ID: "pi-sub-1",
+        SWARM_TOKEN: "ingest-secret",
+      },
+      fetchImpl,
+    })(pi);
+
+    await hooks.tool_result({
+      toolName: "read",
+      toolCallId: "tc-1",
+      input: { path: "src/app.ts" },
+      details: { usage: { input: 30, output: 10, totalTokens: 40 } },
+    });
+
+    await hooks.agent_end({
+      messages: [
+        { role: "user", content: "implement" },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Implemented changes" }],
+          usage: { input: 100, output: 50, cacheRead: 25, cacheWrite: 5, totalTokens: 180 },
+        },
+      ],
+    });
+
+    await hooks.agent_end({
+      usage: { inputTokens: 200, outputTokens: 80, totalTokens: 280, mode: "cumulative" },
+      messages: [{ role: "assistant", content: "Done" }],
+    });
+
+    expect(sendUserMessage).toHaveBeenCalledWith("verify tests");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+
+    const [firstCall, secondCall, thirdCall] = fetchImpl.mock.calls.map(([url, init]) => ({
+      url,
+      headers: init?.headers,
+      body: JSON.parse(String(init?.body)),
+    }));
+
+    expect(firstCall.url).toBe("http://127.0.0.1:4318/api/webhooks/ingest");
+    expect(firstCall.headers).toEqual({
+      "Content-Type": "application/json",
+      Authorization: "Bearer ingest-secret",
+    });
+    expect(firstCall.body).toEqual({
+      runId: "run-pi-1",
+      externalMemberId: "pi-sub-1",
+      cliType: "pi",
+      rawPayload: expect.objectContaining({
+        hook_event_name: "tool_result",
+        toolName: "read",
+        usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
+      }),
+      usage: { inputTokens: 30, outputTokens: 10, totalTokens: 40 },
+      member: { currentWork: "Running read: src/app.ts" },
+    });
+
+    expect(secondCall.body).toEqual({
+      runId: "run-pi-1",
+      externalMemberId: "pi-sub-1",
+      cliType: "pi",
+      rawPayload: expect.objectContaining({
+        hook_event_name: "agent_end",
+        lastAssistantMessage: "Implemented changes",
+        usage: {
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheReadTokens: 25,
+          cacheWriteTokens: 5,
+          totalTokens: 180,
+        },
+      }),
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 25,
+        cacheWriteTokens: 5,
+        totalTokens: 180,
+      },
+      member: { currentWork: "Implemented changes" },
+    });
+
+    expect(thirdCall.body.usage).toEqual({
+      inputTokens: 200,
+      outputTokens: 80,
+      totalTokens: 280,
+      mode: "cumulative",
+    });
+  });
+
+  it("forwards SWARM_RUN_ID in lifecycle mode when SWARM_MEMBER_ID is also set", async () => {
+    const { pi, hooks } = mockPi();
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ action: "allow" }));
+    create({
+      env: { ...env, SWARM_RUN_ID: "run-pi-2" },
+      fetchImpl,
+    })(pi);
+
+    await hooks.agent_end({
+      usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+      messages: [{ role: "assistant", content: "hi" }],
+    });
+
+    const [url, init] = fetchImpl.mock.calls[0]!;
+    expect(url).toBe("http://localhost:4318/api/webhooks/lifecycle/a%20b");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      cliType: "pi",
+      runId: "run-pi-2",
+      rawPayload: expect.objectContaining({
+        hook_event_name: "agent_end",
+        usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+      }),
+    });
+  });
 });
 
 it("loads the default Pi extension using the runtime environment", async () => {

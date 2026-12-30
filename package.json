@@ -6,8 +6,8 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "pnpm -r build",
-    "typecheck": "pnpm -r typecheck",
+    "build": "pnpm --filter @swarm-it/protocol build && pnpm --filter @swarm-it/shim build && pnpm --filter @swarm-it/web build && pnpm --filter @swarm-it/daemon build && pnpm --filter @swarm-it/desktop build",
+    "typecheck": "pnpm --filter @swarm-it/protocol typecheck && pnpm --filter @swarm-it/shim typecheck && pnpm --filter @swarm-it/web typecheck && pnpm --filter @swarm-it/daemon typecheck && pnpm --filter @swarm-it/web build && pnpm --filter @swarm-it/desktop typecheck",
     "test": "pnpm -r test",
     "dev": "pnpm -r --parallel dev",
     "clean": "pnpm -r clean"

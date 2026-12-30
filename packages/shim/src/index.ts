@@ -13,3 +13,9 @@ export function getPiHookTemplatePath(): string {
 
 export * from "./hook.js";
 export * from "./pi.js";
+export * from "./run.js";
+export * from "./emit.js";
+export * from "./frontier.js";
+export * from "./daemon-control.js";
+export * from "./control.js";
+export * from "./skills.js";

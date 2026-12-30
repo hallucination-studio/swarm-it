@@ -1,11 +1,20 @@
-import { MAX_MAILBOX_HOPS, type AgentProfile, type AssignTaskRequest,
-  type CreateMemberRequest, type CreateProfileRequest, type CreateTaskRequest,
-  type CreateTeamRequest, type HealthResponse, type LifecycleEventRecord,
-  type MailboxMessage, type MemberHandoffRequest, type MemberHandoffResponse,
-  type MemberInputRequest, type MergeWorktreeRequest, type MergeWorktreeResponse,
-  type ProbeReport, type ProfileScorecard, type SendMailboxMessageRequest,
-  type Task, type Team, type TeamDetailResponse, type TeamMember,
-  type UpdateProfileRequest, type UpdateTaskRequest, type WakeMemberRequest, type WorktreeDiff,
+import type {
+  AdjudicateNodeRequest,
+  AdjudicateNodeResponse,
+  ApplyRunResultResponse,
+  CreateFalsificationRequest,
+  CreateRunRequest,
+  CreateRunResponse,
+  EscalateNodeRequest,
+  EscalateNodeResponse,
+  FalsificationEntry,
+  HealthResponse,
+  MemberInputRequest,
+  MemberOutputResponse,
+  RunDetailResponse,
+  RunMember,
+  TeamRun,
+  WorktreeDiff,
 } from "@swarm-it/protocol";
 
 declare global {
@@ -76,10 +85,10 @@ export async function waitForDaemonReady(baseUrl: string, {
   throw new Error("Daemon did not become ready");
 }
 
-const profile = (id: string) => "/profiles/" + encodeURIComponent(id);
-const team = (id: string) => "/teams/" + encodeURIComponent(id);
-const member = (id: string) => "/members/" + encodeURIComponent(id);
-const task = (id: string) => "/tasks/" + encodeURIComponent(id);
+const runPath = (id: string) => "/runs/" + encodeURIComponent(id);
+const nodePath = (runId: string, nodeId: string) =>
+  runPath(runId) + "/nodes/" + encodeURIComponent(nodeId);
+const memberPath = (id: string) => "/members/" + encodeURIComponent(id);
 
 export class SwarmApiClient {
   readonly baseUrl: string;
@@ -88,11 +97,22 @@ export class SwarmApiClient {
     this.baseUrl = normalize(baseUrl);
   }
 
-  private async request<T>(path: string, key: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
+  private async request<T>(
+    path: string,
+    {
+      key,
+      method = "GET",
+      body,
+      signal,
+      expectVoid = false,
+    }: { key?: string; method?: string; body?: unknown; signal?: AbortSignal; expectVoid?: boolean } = {},
+  ): Promise<T> {
     const response = await fetch(this.baseUrl + "/api" + path, {
-      method, signal,
+      method,
+      signal,
       ...(body === undefined ? {} : {
-        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       }),
     });
     if (!response.ok) {
@@ -106,58 +126,85 @@ export class SwarmApiClient {
       const message = payload?.message ?? payload?.error?.message ?? payload?.error ?? payload;
       throw new ApiError(response.status, typeof message === "string" && message || response.statusText || "Request failed", payload);
     }
-    if (!key) return undefined as T;
+    if (expectVoid) return undefined as T;
     if (response.status === 204) throw new ApiError(response.status, "Empty response from " + path);
     const payload = await response.json();
     const data = payload?.data ?? payload;
     if (data == null) throw new ApiError(response.status, "Empty response from " + path);
-    return data[key] ?? data;
-  }
-
-  getHealth(signal?: AbortSignal) { return this.request<HealthResponse>("/health", "health", "GET", undefined, signal); }
-
-  listProfiles() { return this.request<AgentProfile[]>("/profiles", "profiles"); }
-  createProfile(body: CreateProfileRequest) { return this.request<AgentProfile>("/profiles", "profile", "POST", body); }
-  updateProfile(id: string, body: UpdateProfileRequest) { return this.request<AgentProfile>(profile(id), "profile", "PATCH", body); }
-  deleteProfile(id: string) { return this.request<void>(profile(id), "", "DELETE"); }
-  runProfileProbe(id: string) { return this.request<ProbeReport>(profile(id) + "/probe", "report", "POST"); }
-  getProfileScorecard(id: string) { return this.request<ProfileScorecard>(profile(id) + "/scorecard", "scorecard"); }
-
-  listTeams() { return this.request<Team[]>("/teams", "teams"); }
-  createTeam(body: CreateTeamRequest) { return this.request<Team>("/teams", "team", "POST", body); }
-  getTeamDetail(id: string) { return this.request<TeamDetailResponse>(team(id), "detail"); }
-  deleteTeam(id: string) { return this.request<void>(team(id), "", "DELETE"); }
-
-  listMembers(id: string) { return this.request<TeamMember[]>(team(id) + "/members", "members"); }
-  createMember(id: string, body: CreateMemberRequest) { return this.request<TeamMember>(team(id) + "/members", "member", "POST", body); }
-  startMember(id: string) { return this.request<TeamMember>(member(id) + "/start", "member", "POST"); }
-  wakeMember(id: string, body: WakeMemberRequest) { return this.request<TeamMember>(member(id) + "/wake", "member", "POST", body); }
-  killMember(id: string) { return this.request<TeamMember>(member(id) + "/kill", "member", "POST"); }
-  sendMemberInput(id: string, body: MemberInputRequest) { return this.request<void>(member(id) + "/input", "", "POST", body); }
-  handoffMember(id: string, body: MemberHandoffRequest) {
-    return this.request<MemberHandoffResponse>(member(id) + "/handoff", "handoff", "POST", body);
-  }
-
-  listTasks(id: string) { return this.request<Task[]>(team(id) + "/tasks", "tasks"); }
-  createTask(id: string, body: CreateTaskRequest) { return this.request<Task>(team(id) + "/tasks", "task", "POST", body); }
-  updateTask(id: string, body: UpdateTaskRequest) { return this.request<Task>(task(id), "task", "PATCH", body); }
-  assignTask(id: string, body: AssignTaskRequest) { return this.request<Task>(task(id) + "/assign", "task", "POST", body); }
-
-  listMailbox(id: string) { return this.request<MailboxMessage[]>(team(id) + "/mailbox", "messages"); }
-  async sendMailboxMessage(id: string, body: SendMailboxMessageRequest) {
-    const hops = body.hopCount ?? 0;
-    if (!Number.isInteger(hops) || hops < 0 || hops > MAX_MAILBOX_HOPS) {
-      throw new ApiError(400, `Hop count must be between 0 and ${MAX_MAILBOX_HOPS}.`);
+    if (key && typeof data === "object" && !Array.isArray(data) && key in data) {
+      return (data as Record<string, unknown>)[key] as T;
     }
-    return this.request<MailboxMessage>(team(id) + "/mailbox", "message", "POST", body);
+    return data as T;
   }
 
-  getWorktreeDiff(id: string) { return this.request<WorktreeDiff>(member(id) + "/diff", "diff"); }
-  mergeWorktree(id: string, body: MergeWorktreeRequest) {
-    return this.request<MergeWorktreeResponse>(member(id) + "/merge", "result", "POST", body);
+  getHealth(signal?: AbortSignal) {
+    return this.request<HealthResponse>("/health", { key: "health", signal });
   }
-  cleanupWorktree(id: string) { return this.request<void>(member(id) + "/worktree", "", "DELETE"); }
-  listLifecycleEvents(id: string) { return this.request<LifecycleEventRecord[]>(team(id) + "/events", "events"); }
+
+  listRuns(signal?: AbortSignal) {
+    return this.request<TeamRun[]>("/runs", { key: "runs", signal });
+  }
+
+  createRun(body: CreateRunRequest) {
+    return this.request<CreateRunResponse>("/runs", { method: "POST", body });
+  }
+
+  getRunDetail(id: string, signal?: AbortSignal) {
+    return this.request<RunDetailResponse>(runPath(id), { signal });
+  }
+
+  adjudicateNode(runId: string, nodeId: string, body: AdjudicateNodeRequest) {
+    return this.request<AdjudicateNodeResponse>(nodePath(runId, nodeId) + "/adjudicate", {
+      method: "POST",
+      body,
+    });
+  }
+
+  escalateNode(runId: string, nodeId: string, body: EscalateNodeRequest) {
+    return this.request<EscalateNodeResponse>(nodePath(runId, nodeId) + "/escalate", {
+      method: "POST",
+      body,
+    });
+  }
+
+  addFalsification(runId: string, body: CreateFalsificationRequest) {
+    return this.request<FalsificationEntry>(runPath(runId) + "/ledger", {
+      method: "POST",
+      body,
+    });
+  }
+
+  getRunDiff(runId: string) {
+    return this.request<WorktreeDiff>(runPath(runId) + "/diff", { key: "diff" });
+  }
+
+  applyVerifiedResult(runId: string) {
+    return this.request<ApplyRunResultResponse>(runPath(runId) + "/apply", { method: "POST" });
+  }
+
+  cancelRun(id: string) {
+    return this.request<TeamRun>(runPath(id) + "/cancel", { key: "run", method: "POST" });
+  }
+
+  deleteRun(id: string) {
+    return this.request<void>(runPath(id), { method: "DELETE", expectVoid: true });
+  }
+
+  getMemberOutput(id: string) {
+    return this.request<MemberOutputResponse>(memberPath(id) + "/output", { key: "memberOutput" });
+  }
+
+  sendMemberInput(id: string, body: MemberInputRequest) {
+    return this.request<void>(memberPath(id) + "/input", { method: "POST", body, expectVoid: true });
+  }
+
+  killMember(id: string) {
+    return this.request<RunMember>(memberPath(id) + "/kill", { key: "member", method: "POST" });
+  }
+
+  getWorktreeDiff(id: string) {
+    return this.request<WorktreeDiff>(memberPath(id) + "/diff", { key: "diff" });
+  }
 }
 
 export const createApiClient = (baseUrl: string) => new SwarmApiClient(baseUrl);

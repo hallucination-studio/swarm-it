@@ -1,1 +1,1 @@
-export { WorktreeManager, type GitOptions } from "./manager.js";
+export * from "./manager.js";

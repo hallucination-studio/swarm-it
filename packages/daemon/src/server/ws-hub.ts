@@ -1,6 +1,7 @@
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { WsClientMessageSchema, type WsEventEnvelope } from "@swarm-it/protocol";
+import type { SwarmDatabase } from "../db/index.js";
 import type { PtySupervisor } from "../pty/index.js";
 
 export function allowedOrigin(origin?: string) {
@@ -9,17 +10,19 @@ export function allowedOrigin(origin?: string) {
 }
 
 interface Subscription {
-  allTeams: boolean;
-  teams: Set<string>;
+  allRuns: boolean;
+  runs: Set<string>;
 }
 
 export class WsHub {
   private readonly server: WebSocketServer;
   private readonly clients = new Map<WebSocket, Subscription>();
 
-  constructor(server: Server, private readonly supervisor: PtySupervisor) {
+  constructor(server: Server, private readonly supervisor: PtySupervisor, _db: SwarmDatabase) {
     this.server = new WebSocketServer({
-      server, path: "/ws", maxPayload: 1024 * 1024,
+      server,
+      path: "/ws",
+      maxPayload: 1024 * 1024,
       verifyClient: ({ req }: { req: IncomingMessage }) => allowedOrigin(req.headers.origin),
     });
     // ws forwards HTTP listen failures. Fastify reports them to the start() caller.
@@ -27,7 +30,7 @@ export class WsHub {
       if (server.listening) console.error("WebSocket server error", error);
     });
     this.server.on("connection", socket => {
-      const sub: Subscription = { allTeams: false, teams: new Set() };
+      const sub: Subscription = { allRuns: false, runs: new Set() };
       this.clients.set(socket, sub);
       socket.on("close", () => this.clients.delete(socket));
       socket.on("error", () => socket.terminate());
@@ -35,13 +38,30 @@ export class WsHub {
         try {
           const message = WsClientMessageSchema.parse(JSON.parse(data.toString()));
           switch (message.type) {
-            case "subscribe":
-              if (message.teamId === undefined) sub.allTeams = true;
-              else sub.teams.add(message.teamId);
+            case "subscribe": {
+              // Pending output is already in the snapshot, even for overlapping subscriptions.
+              this.clients.delete(socket);
+              try {
+                this.supervisor.flushPendingPtyData(message.runId);
+              } finally {
+                this.clients.set(socket, sub);
+              }
+              if (message.runId === undefined) sub.allRuns = true;
+              else sub.runs.add(message.runId);
+              for (const { runId, memberId, output } of this.supervisor.listBufferedMembers(message.runId)) {
+                if (socket.readyState !== WebSocket.OPEN) break;
+                socket.send(JSON.stringify({
+                  type: "member.pty_snapshot",
+                  runId,
+                  memberId,
+                  output,
+                } satisfies WsEventEnvelope));
+              }
               break;
+            }
             case "unsubscribe":
-              if (message.teamId === undefined) sub.allTeams = false;
-              else sub.teams.delete(message.teamId);
+              if (message.runId === undefined) sub.allRuns = false;
+              else sub.runs.delete(message.runId);
               break;
             case "pty.input":
               this.supervisor.write(message.memberId, message.data);
@@ -61,11 +81,12 @@ export class WsHub {
   }
 
   broadcast(event: WsEventEnvelope) {
-    const teamId = event.type === "probe.updated" ? undefined :
-      event.type === "team.updated" ? event.team.id : event.teamId;
+    const runId = event.type === "run.created" || event.type === "run.updated"
+      ? event.run.id
+      : event.runId;
     const frame = JSON.stringify(event);
     for (const [socket, sub] of this.clients) {
-      if (socket.readyState === WebSocket.OPEN && (teamId === undefined || sub.allTeams || sub.teams.has(teamId))) {
+      if (socket.readyState === WebSocket.OPEN && (sub.allRuns || sub.runs.has(runId))) {
         socket.send(frame);
       }
     }

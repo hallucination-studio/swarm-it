@@ -1,347 +1,333 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
+import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
+import { RunListResponseSchema } from "@swarm-it/protocol";
 import {
-  LifecycleStateSchema,
-  TaskSchema,
-  TeamMemberSchema,
-  WsEventEnvelopeSchema,
-  type LifecycleState,
-  type WsClientMessage,
-  type WsEventEnvelope,
-} from "@swarm-it/protocol";
+  desktopTauriConfPath,
+  startBuiltDaemon,
+  stopChild,
+  waitFor,
+  webDistDir,
+  type StartedDaemon,
+} from "./helpers.js";
 
-const repoRoot = resolve(import.meta.dirname, "../../../..");
-const daemonCliPath = join(repoRoot, "packages/daemon/dist/cli.js");
-const webDistDir = join(repoRoot, "apps/web/dist");
-const shimCliPath = join(repoRoot, "packages/shim/dist/cli.js");
-const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" };
+const DEFAULT_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
-function runGit(cwd: string, ...args: string[]) {
-  execFileSync("git", ["-c", "user.name=swarm-e2e", "-c", "user.email=e2e@swarm.local", ...args], {
-    cwd,
-    env: gitEnv,
-    stdio: "pipe",
+async function assertPortFree(port: number): Promise<void> {
+  await new Promise<void>((resolveOk, reject) => {
+    const server = createServer();
+    server.once("error", err => {
+      reject(new Error(`Port 127.0.0.1:${port} is already in use (${err.message}). Stop any stale daemon before running E2E.`));
+    });
+    server.listen(port, "127.0.0.1", () => {
+      server.close(closeErr => (closeErr ? reject(closeErr) : resolveOk()));
+    });
   });
 }
 
-async function waitFor<T>(predicate: () => T | undefined | false, description: string, timeoutMs = 10_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = predicate();
-    if (value) return value;
-    await new Promise(resolveDelay => setTimeout(resolveDelay, 25));
-  }
-  throw new Error(`Timed out waiting for: ${description}`);
-}
+class CdpClient {
+  private nextId = 1;
+  private readonly pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
 
-async function startBuiltDaemon(dbPath: string) {
-  if (!existsSync(daemonCliPath)) throw new Error(`Built daemon CLI not found at ${daemonCliPath}`);
-  if (!existsSync(join(webDistDir, "index.html"))) throw new Error(`Built web dist not found at ${webDistDir}`);
-
-  const child = spawn(
-    process.execPath,
-    [daemonCliPath, "--port", "0", "--db", dbPath, "--static-dir", webDistDir],
-    {
-      cwd: repoRoot,
-      env: gitEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-
-  let stderr = "";
-  child.stderr.on("data", chunk => {
-    stderr += chunk.toString();
-  });
-
-  const port = await new Promise<number>((resolvePort, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for SWARM_DAEMON_READY. stderr:\n${stderr}`));
-    }, 10_000);
-
-    const rl = createInterface({ input: child.stdout });
-    rl.on("line", line => {
-      const match = /^SWARM_DAEMON_READY port=(\d+)$/.exec(line.trim());
-      if (match) {
-        clearTimeout(timer);
-        rl.close();
-        resolvePort(Number(match[1]));
+  private constructor(
+    readonly chrome: ChildProcess,
+    readonly ws: WebSocket,
+  ) {
+    ws.on("message", raw => {
+      const msg = JSON.parse(raw.toString()) as { id?: number; result?: unknown; error?: { message?: string } };
+      if (typeof msg.id === "number") {
+        const entry = this.pending.get(msg.id);
+        if (!entry) return;
+        this.pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(msg.error.message ?? "CDP error"));
+        else entry.resolve(msg.result);
       }
     });
+  }
 
-    child.once("exit", (code, signal) => {
-      clearTimeout(timer);
-      rl.close();
-      reject(new Error(`Daemon exited prematurely (code=${code}, signal=${signal}). stderr:\n${stderr}`));
+  static async launch(chromeBin: string, userDataDir: string): Promise<CdpClient> {
+    const chrome = spawn(
+      chromeBin,
+      [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--remote-debugging-port=0",
+        `--user-data-dir=${userDataDir}`,
+        "about:blank",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    let stderr = "";
+    const browserWsUrl = await new Promise<string>((resolveUrl, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for Chrome DevTools URL. stderr:\n${stderr}`));
+      }, 10_000);
+
+      chrome.stderr.on("data", chunk => {
+        const text = chunk.toString();
+        stderr += text;
+        const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
+        if (match) {
+          clearTimeout(timer);
+          resolveUrl(match[1]);
+        }
+      });
+
+      chrome.once("exit", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(`Chrome exited early (code=${code}, signal=${signal}). stderr:\n${stderr}`));
+      });
     });
-  });
 
-  return { child, port };
-}
+    const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/, "http:");
+    const targetsRes = await fetch(`${cdpOrigin}/json/list`);
+    const targets = (await targetsRes.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+    const pageTarget = targets.find(t => t.type === "page" && t.webSocketDebuggerUrl);
+    if (!pageTarget?.webSocketDebuggerUrl) {
+      await stopChild(chrome);
+      throw new Error(`No Chrome page target found in ${JSON.stringify(targets)}`);
+    }
 
-async function stopChild(child: ChildProcess | undefined) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = await Promise.race([
-    once(child, "exit").then(() => true),
-    new Promise<false>(resolveDelay => setTimeout(() => resolveDelay(false), 5_000)),
-  ]);
-  if (!exited && child.exitCode === null) {
-    child.kill("SIGKILL");
-    await once(child, "exit");
+    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await once(ws, "open");
+    const client = new CdpClient(chrome, ws);
+    await client.send("Page.enable");
+    await client.send("Runtime.enable");
+    return client;
+  }
+
+  send<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((resolveResult, reject) => {
+      this.pending.set(id, {
+        resolve: value => resolveResult(value as T),
+        reject,
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate<T>(expression: string): Promise<T> {
+    const res = await this.send<{
+      result?: { value?: T; description?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      const msg = res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "Runtime.evaluate failed";
+      throw new Error(msg);
+    }
+    return res.result?.value as T;
+  }
+
+  async close(): Promise<void> {
+    for (const { reject } of this.pending.values()) {
+      reject(new Error("CDP client closed"));
+    }
+    this.pending.clear();
+    if (this.ws.readyState === WebSocket.OPEN) {
+      this.ws.close();
+    }
+    await stopChild(this.chrome);
   }
 }
 
-describe("Web + Daemon E2E", () => {
-  let daemonProc: ChildProcess | undefined;
-  let socket: WebSocket | undefined;
-  const tempRoot = mkdtempSync(join(tmpdir(), "swarm-web-daemon-e2e-"));
+describe("Web UI (127.0.0.1:4318) & Desktop Consistency E2E", () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "swarm-web-4318-e2e-"));
+  let daemon: StartedDaemon | undefined;
+  let cdp: CdpClient | undefined;
 
   afterAll(async () => {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.close();
-    }
-    await stopChild(daemonProc);
+    await cdp?.close();
+    await stopChild(daemon?.child);
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it("serves web dist, handles REST/WS lifecycle, PTY I/O, worktree isolation, and hooks", async () => {
-    const dbPath = join(tempRoot, "swarm.sqlite");
-    const repoDir = join(tempRoot, "repo");
-    const payloadsDir = join(tempRoot, "payloads");
-    execFileSync("mkdir", ["-p", repoDir, payloadsDir]);
+  it("renders non-blank Web UI on http://127.0.0.1:4318/ without --static-dir, accepts UI requirements, live-updates from webhooks, and matches Desktop frontendDist", async () => {
+    const chromeBin = process.env.CHROME_BIN ?? DEFAULT_CHROME_BIN;
+    expect(existsSync(chromeBin), `Headless Chrome binary not found at ${chromeBin}`).toBe(true);
+    expect(existsSync(join(webDistDir, "index.html")), `Built web dist missing at ${webDistDir}`).toBe(true);
 
-    runGit(repoDir, "init", "-q", "-b", "main");
-    writeFileSync(join(repoDir, "README.md"), "# E2E Repo\n");
-    runGit(repoDir, "add", ".");
-    runGit(repoDir, "commit", "-qm", "initial commit");
+    // 1. Desktop consistency check: apps/desktop/src-tauri/tauri.conf.json -> apps/web/dist
+    const tauriConf = JSON.parse(readFileSync(desktopTauriConfPath, "utf8")) as {
+      build?: { frontendDist?: string };
+    };
+    expect(tauriConf.build?.frontendDist).toBe("../../web/dist");
+    const resolvedDesktopDist = resolve(dirname(desktopTauriConfPath), tauriConf.build!.frontendDist!);
+    expect(resolvedDesktopDist).toBe(webDistDir);
+    const builtIndexHtml = readFileSync(join(webDistDir, "index.html"), "utf8");
+    expect(builtIndexHtml).toContain('<div id="root"></div>');
 
-    const started = await startBuiltDaemon(dbPath);
-    daemonProc = started.child;
-    const baseUrl = `http://127.0.0.1:${started.port}`;
+    // 2. Ensure :4318 is free and start built daemon WITHOUT --static-dir to verify auto-detection
+    await assertPortFree(4318);
+    const dbPath = join(tempRoot, "daemon-4318.sqlite");
+    daemon = await startBuiltDaemon({ dbPath, port: 4318 });
+    expect(daemon.port).toBe(4318);
 
-    // 1. Verify static Web UI and /api/health
-    const htmlRes = await fetch(`${baseUrl}/`);
-    expect(htmlRes.status).toBe(200);
-    const html = await htmlRes.text();
-    expect(html).toContain('<div id="root">');
+    const rootHttp = await fetch("http://127.0.0.1:4318/");
+    expect(rootHttp.status).toBe(200);
+    expect(await rootHttp.text()).toBe(builtIndexHtml);
 
-    const healthRes = await fetch(`${baseUrl}/api/health`);
-    expect(healthRes.status).toBe(200);
-    expect(await healthRes.json()).toMatchObject({ ok: true });
+    // 3. Open http://127.0.0.1:4318/ in real headless Google Chrome
+    const chromeDataDir = join(tempRoot, "chrome-profile");
+    cdp = await CdpClient.launch(chromeBin, chromeDataDir);
+    await cdp.send("Page.navigate", { url: "http://127.0.0.1:4318/" });
 
-    async function api<T = unknown>(
-      method: "GET" | "POST" | "PATCH" | "DELETE",
-      path: string,
-      body?: unknown,
-      expectedStatus = 200,
-    ): Promise<T> {
-      const res = await fetch(`${baseUrl}/api${path}`, {
-        method,
-        headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-        body: body === undefined ? undefined : JSON.stringify(body),
+    const getBodyText = () => cdp!.evaluate<string>("document.body ? document.body.innerText : ''");
+
+    // Verify immediate non-blank empty state (zero legacy CRUD or waiting gate)
+    const emptyText = await waitFor(async () => {
+      const text = await getBodyText();
+      return text.includes("Connected") && text.includes("Describe a Requirement") ? text : false;
+    }, "initial Web UI Connected + Describe a Requirement on :4318");
+
+    expect(emptyText).toContain("0% Overall Progress");
+    expect(emptyText).toContain("0 Active Pulses");
+    expect(emptyText).toContain("0 Total Tokens");
+    expect(emptyText).not.toContain("Waiting for the swarm-it daemon");
+    expect(emptyText).not.toContain("Create Team");
+    expect(emptyText).not.toContain("Add Member");
+    expect(emptyText).not.toContain("Create Task");
+    expect(emptyText).not.toContain("Profiles & Calibration");
+
+    // 4. Submit a requirement directly through the browser UI
+    const requirementText = "Optimize multi-agent scaling and telemetry pipeline";
+    const submitted = await cdp.evaluate<boolean>(`(() => {
+      const select = document.querySelector('select[aria-label="CLI runner"]');
+      const textarea = document.querySelector('textarea[aria-label="Requirement"]');
+      const button = Array.from(document.querySelectorAll('button[type="submit"]'))
+        .find(b => b.textContent && b.textContent.includes('Start Run'));
+      if (!select || !textarea || !button) return false;
+
+      const setSelectValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setSelectValue.call(select, 'generic');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+
+      const setTextareaValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setTextareaValue.call(textarea, ${JSON.stringify(requirementText)});
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+
+      button.click();
+      return true;
+    })()`);
+    expect(submitted).toBe(true);
+
+    await waitFor(async () => {
+      const text = await getBodyText();
+      return text.includes(requirementText) && text.includes("QUEUED") ? text : false;
+    }, "browser UI showing newly submitted QUEUED run");
+
+    const runsRes = await fetch("http://127.0.0.1:4318/api/runs");
+    const { runs } = RunListResponseSchema.parse(await runsRes.json());
+    expect(runs).toHaveLength(1);
+    const runId = runs[0].id;
+
+    // 5. Inject external CLI webhooks spawning dynamic subagents, currentWork, progress & tokens
+    async function postWebhook(payload: Record<string, unknown>) {
+      const res = await fetch("http://127.0.0.1:4318/api/webhooks/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId, ...payload }),
       });
-      const text = await res.text();
-      expect(res.status, `${method} ${path} -> ${text}`).toBe(expectedStatus);
-      return (text ? JSON.parse(text) : undefined) as T;
+      expect(res.status, await res.clone().text()).toBe(200);
     }
 
-    // 2. Create Profile and Team via REST
-    const profile = await api<{ id: string }>("POST", "/profiles", {
-      name: "Shell Mock AGY",
-      cliType: "agy",
-      binaryPath: "/bin/sh",
-      tier: "T2_BUILDER",
-    }, 201);
-
-    const team = await api<{ id: string }>("POST", "/teams", {
-      name: "E2E Control Plane Team",
-      repoPath: repoDir,
-      baseBranch: "main",
-    }, 201);
-
-    // 3. Connect WS client and subscribe to teamId
-    socket = new WebSocket(`ws://127.0.0.1:${started.port}/ws`);
-    const events: WsEventEnvelope[] = [];
-    socket.on("message", raw => {
-      events.push(WsEventEnvelopeSchema.parse(JSON.parse(raw.toString())));
+    await postWebhook({
+      externalMemberId: "lead-cli",
+      member: {
+        name: "Orchestrator Lead",
+        role: "LEAD",
+        cliType: "codex",
+        status: "ACTIVE",
+        currentWork: "Decomposing auth & test tasks",
+      },
+      event: { kind: "member_spawn", summary: "Lead started" },
+      usage: { inputTokens: 1000, outputTokens: 400 },
     });
-    await once(socket, "open");
 
-    const sendWs = (msg: WsClientMessage) => socket!.send(JSON.stringify(msg));
-    sendWs({ type: "subscribe", teamId: team.id });
-    const pongWait = once(socket, "pong");
-    sendWs({ type: "ping" });
-    await pongWait;
-
-    // 4. Create Member (creates Git worktree) and Tasks via REST
-    const member = TeamMemberSchema.parse(
-      await api("POST", `/teams/${team.id}/members`, {
-        profileId: profile.id,
-        name: "Builder-1",
-        role: "BUILDER",
-      }, 201),
-    );
-    expect(member.lifecycleState).toBe("SPAWNING");
-    expect(member.worktreePath).toBeTruthy();
-    expect(existsSync(member.worktreePath!)).toBe(true);
-    expect(member.branchName).toBe(`swarm/${team.id}/${member.id}`);
-
-    const initialStateEvent = await waitFor(
-      () => events.find(e => e.type === "member.state_changed" && e.memberId === member.id),
-      "initial member.state_changed event",
-    );
-    expect(initialStateEvent).toMatchObject({ nextState: "SPAWNING" });
-
-    const task1 = TaskSchema.parse(
-      await api("POST", `/teams/${team.id}/tasks`, {
-        title: "Create hello.txt",
-        specMarkdown: "Write hello into hello.txt",
-        allowedPaths: ["hello.txt"],
-        verifyCommand: "grep -q hello hello.txt",
-      }, 201),
-    );
-    const task2 = TaskSchema.parse(
-      await api("POST", `/teams/${team.id}/tasks`, {
-        title: "Dependent task",
-        specMarkdown: "Runs after task1",
-        dependsOn: [task1.id],
-      }, 201),
-    );
-    expect(task2.status).toBe("PENDING");
-
-    const assignedTask = TaskSchema.parse(
-      await api("POST", `/tasks/${task1.id}/assign`, { memberId: member.id }),
-    );
-    expect(assignedTask.status).toBe("IN_PROGRESS");
-
-    // 5. Start member PTY and verify WS pty_data + pty.input
-    const startedMember = TeamMemberSchema.parse(await api("POST", `/members/${member.id}/start`));
-    expect(startedMember.pid).toBeGreaterThan(0);
-
-    const hooksJsonPath = join(member.worktreePath!, ".agents", "hooks.json");
-    expect(existsSync(hooksJsonPath)).toBe(true);
-    const hooksConfig = JSON.parse(readFileSync(hooksJsonPath, "utf8"));
-    expect(hooksConfig["swarm-it"].SessionStart[0].command).toContain("hook agy");
-
-    const ptyOutput = () =>
-      events
-        .filter((e): e is Extract<WsEventEnvelope, { type: "member.pty_data" }> =>
-          e.type === "member.pty_data" && e.memberId === member.id)
-        .map(e => e.chunk)
-        .join("");
-
-    sendWs({ type: "pty.input", memberId: member.id, data: "echo E2E_PTY_READY\r" });
-    await waitFor(() => ptyOutput().includes("E2E_PTY_READY"), "PTY echo output over WebSocket");
-
-    // 6. Trigger Lifecycle Webhooks from inside the PTY using the injected shim & env
-    const runHookViaPty = async (
-      filename: string,
-      payload: Record<string, unknown>,
-      expectedNextState: LifecycleState,
-    ) => {
-      const payloadFile = join(payloadsDir, filename);
-      writeFileSync(payloadFile, JSON.stringify(payload));
-      const beforeCount = events.filter(
-        e => e.type === "member.state_changed" && e.memberId === member.id,
-      ).length;
-      sendWs({
-        type: "pty.input",
-        memberId: member.id,
-        data: `node "${shimCliPath}" hook agy < "${payloadFile}"\r`,
-      });
-      return waitFor(() => {
-        const stateEvents = events.filter(
-          (e): e is Extract<WsEventEnvelope, { type: "member.state_changed" }> =>
-            e.type === "member.state_changed" && e.memberId === member.id,
-        );
-        return stateEvents.slice(beforeCount).find(e => e.nextState === expectedNextState);
-      }, `member.state_changed -> ${expectedNextState}`);
-    };
-
-    const convId = "e2e-conv-1";
-    await runHookViaPty(
-      "1-session-start.json",
-      { hookEventName: "SessionStart", conversationId: convId, cwd: member.worktreePath },
-      "READY",
-    );
-    await runHookViaPty(
-      "2-turn-start.json",
-      { hookEventName: "PreInvocation", conversationId: convId, invocationNum: 0, initialNumSteps: 0 },
-      "WORKING",
-    );
-    await runHookViaPty(
-      "3-pre-tool.json",
-      {
-        hookEventName: "PreToolUse",
-        conversationId: convId,
-        toolCall: { id: "tc-1", name: "write_to_file", args: { TargetFile: "hello.txt" } },
-        stepIdx: 0,
+    await postWebhook({
+      externalMemberId: "worker-cli",
+      parentExternalMemberId: "lead-cli",
+      member: {
+        name: "Router Worker",
+        role: "WORKER",
+        cliType: "codex",
+        status: "TOOL_ACTIVE",
+        currentTool: "edit_file",
+        currentWork: "Refactoring webhook router",
       },
-      "TOOL_ACTIVE",
-    );
-    await runHookViaPty(
-      "4-post-tool.json",
-      {
-        hookEventName: "PostToolUse",
-        conversationId: convId,
-        toolCall: { id: "tc-1", name: "write_to_file", args: { TargetFile: "hello.txt" } },
-        stepIdx: 0,
+      progress: { progressPct: 65 },
+      usage: { inputTokens: 1500, outputTokens: 500, cacheReadTokens: 300 },
+    });
+
+    await postWebhook({
+      externalMemberId: "scout-cli",
+      parentExternalMemberId: "lead-cli",
+      member: {
+        name: "Security Scout",
+        role: "SCOUT",
+        cliType: "agy",
+        status: "ACTIVE",
+        currentWork: "Auditing static asset headers",
       },
-      "WORKING",
+      usage: { inputTokens: 350, outputTokens: 200 },
+    });
+
+    // Verify live DOM updates automatically (no page reload)
+    const activeDomText = await waitFor(async () => {
+      const text = await getBodyText();
+      return text.includes("4,250 Total Tokens") && text.includes("Auditing static asset headers")
+        ? text
+        : false;
+    }, "live DOM update from injected webhooks");
+
+    expect(activeDomText).toContain("65%");
+    expect(activeDomText).toContain("3 active / 3 pulses");
+    expect(activeDomText).toContain("4,250 Total Tokens");
+    expect(activeDomText).toContain("Input: 2,850");
+    expect(activeDomText).toContain("Output: 1,100");
+    expect(activeDomText).toContain("Cache Read: 300");
+    expect(activeDomText).toContain("Orchestrator Lead");
+    expect(activeDomText).toContain("Decomposing auth & test tasks");
+    expect(activeDomText).toContain("Router Worker");
+    expect(activeDomText).toContain("Refactoring webhook router");
+    expect(activeDomText).toContain("Security Scout");
+    expect(activeDomText).toContain("Auditing static asset headers");
+
+    const progressVal = await cdp.evaluate<string | null>(
+      "document.querySelector('[role=\"progressbar\"][aria-label=\"Overall Progress\"]')?.getAttribute('aria-valuenow') ?? null",
     );
+    expect(progressVal).toBe("65");
 
-    // Create the expected deliverable in the worktree via PTY before Stop
-    sendWs({ type: "pty.input", memberId: member.id, data: "echo hello > hello.txt && echo WROTE_HELLO\r" });
-    await waitFor(() => ptyOutput().includes("WROTE_HELLO"), "file creation inside PTY");
+    // 6. Complete run via webhook and verify live completion state in DOM
+    await postWebhook({
+      event: { kind: "run_complete", summary: "All checks green" },
+      run: { status: "COMPLETED", summary: "All checks green" },
+      progress: { progressPct: 100 },
+    });
 
-    await runHookViaPty(
-      "5-stop.json",
-      {
-        hookEventName: "Stop",
-        conversationId: convId,
-        executionNum: 0,
-        terminationReason: "NO_TOOL_CALL",
-        fullyIdle: true,
-        continuationActive: false,
-      },
-      "IDLE",
+    const completedDomText = await waitFor(async () => {
+      const text = await getBodyText();
+      return text.includes("COMPLETED") && text.includes("0 active / 3 pulses") ? text : false;
+    }, "live DOM completion update");
+
+    expect(completedDomText).toContain("100%");
+    expect(completedDomText).toContain("0 active / 3 pulses");
+    expect(completedDomText).toContain("All checks green");
+    const finalProgressVal = await cdp.evaluate<string | null>(
+      "document.querySelector('[role=\"progressbar\"][aria-label=\"Overall Progress\"]')?.getAttribute('aria-valuenow') ?? null",
     );
-
-    const observedStates = events
-      .filter(
-        (e): e is Extract<WsEventEnvelope, { type: "member.state_changed" }> =>
-          e.type === "member.state_changed" && e.memberId === member.id,
-      )
-      .map(e => LifecycleStateSchema.parse(e.nextState));
-
-    expect(observedStates).toEqual([
-      "SPAWNING",
-      "READY",
-      "WORKING",
-      "TOOL_ACTIVE",
-      "WORKING",
-      "VERIFYING_STOP",
-      "IDLE",
-    ]);
-
-    // Verify Task 1 completed and Task 2 became READY via WS
-    await waitFor(
-      () => events.some(e => e.type === "task.updated" && e.task.id === task1.id && e.task.status === "DONE"),
-      "task1 DONE event",
-    );
-    await waitFor(
-      () => events.some(e => e.type === "task.updated" && e.task.id === task2.id && e.task.status === "READY"),
-      "task2 READY event",
-    );
-
-    // Cleanly kill member PTY before teardown
-    const killed = TeamMemberSchema.parse(await api("POST", `/members/${member.id}/kill`));
-    expect(killed.lifecycleState).toBe("TERMINATED");
-  }, 30_000);
+    expect(finalProgressVal).toBe("100");
+  }, 45_000);
 });

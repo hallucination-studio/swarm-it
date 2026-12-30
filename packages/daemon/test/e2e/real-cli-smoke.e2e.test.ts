@@ -2,16 +2,19 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import { WsEventEnvelopeSchema, type WsEventEnvelope } from "@swarm-it/protocol";
-import { buildMemberEnv, createDaemonServer, type DaemonServer } from "../../src/index.js";
+import {
+  RunDetailResponseSchema,
+  WsEventEnvelopeSchema,
+  type WsEventEnvelope,
+} from "@swarm-it/protocol";
+import { createDaemonServer, type DaemonServer } from "../../src/index.js";
+import { shimCliPath, waitFor, webDistDir } from "./helpers.js";
 
 const CODEX_BIN = "/opt/homebrew/bin/codex";
 const AGY_BIN = "/Users/murphy/.local/bin/agy";
-const repoRoot = resolve(import.meta.dirname, "../../../..");
-const shimCliPath = join(repoRoot, "packages/shim/dist/cli.js");
 const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" };
 
 function runGit(cwd: string, ...args: string[]) {
@@ -22,49 +25,27 @@ function runGit(cwd: string, ...args: string[]) {
   });
 }
 
-async function runCliProcess(
-  command: string,
+async function runWrappedCli(
   args: string[],
   cwd: string,
-  env: NodeJS.ProcessEnv,
   timeoutMs: number,
-) {
-  const child = spawn(command, args, {
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, [shimCliPath, "run", ...args], {
     cwd,
-    env,
+    env: process.env,
     stdio: ["ignore", "pipe", "pipe"],
   });
-
   let stdout = "";
   let stderr = "";
-  let authBlocked = false;
-
-  const checkAuth = (chunk: string) => {
-    if (/Authentication required|Please sign in/i.test(chunk)) {
-      authBlocked = true;
-      child.kill("SIGTERM");
-    }
-  };
-
-  child.stdout.setEncoding("utf8").on("data", chunk => {
-    stdout += chunk;
-    checkAuth(chunk);
-  });
-  child.stderr.setEncoding("utf8").on("data", chunk => {
-    stderr += chunk;
-    checkAuth(chunk);
-  });
-
-  const timer = setTimeout(() => {
-    child.kill("SIGTERM");
-  }, timeoutMs);
-
-  const [code, signal] = (await once(child, "exit")) as [number | null, NodeJS.Signals | null];
+  child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const timer = setTimeout(() => { child.kill("SIGTERM"); }, timeoutMs);
+  const [code] = (await once(child, "exit")) as [number | null, NodeJS.Signals | null];
   clearTimeout(timer);
-  return { code, signal, stdout, stderr, authBlocked };
+  return { code, stdout, stderr };
 }
 
-describe.runIf(process.env.SWARM_REAL_CLI_SMOKE === "1")("Real CLI Hook E2E Smoke", () => {
+describe.runIf(process.env.SWARM_REAL_CLI_SMOKE === "1")("Real CLI Automated Run Smoke", () => {
   const tempDirs: string[] = [];
   const daemons: DaemonServer[] = [];
 
@@ -77,8 +58,8 @@ describe.runIf(process.env.SWARM_REAL_CLI_SMOKE === "1")("Real CLI Hook E2E Smok
     }
   });
 
-  async function setupSmokeEnv(cliType: "codex" | "agy", binaryPath: string) {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), `swarm-real-${cliType}-`)));
+  function setupRepo(name: string) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), `swarm-real-${name}-`)));
     tempDirs.push(root);
     const repoDir = join(root, "repo");
     execFileSync("mkdir", ["-p", repoDir]);
@@ -86,15 +67,22 @@ describe.runIf(process.env.SWARM_REAL_CLI_SMOKE === "1")("Real CLI Hook E2E Smok
     writeFileSync(join(repoDir, "marker.txt"), "SWARM_SMOKE_NONCE=REAL_HOOK_42\n");
     runGit(repoDir, "add", ".");
     runGit(repoDir, "commit", "-qm", "initial marker");
+    return repoDir;
+  }
 
+  it("wraps real codex CLI via swarm-it run with injected hooks and zero manual setup", async () => {
+    expect(existsSync(CODEX_BIN)).toBe(true);
+    const repoDir = setupRepo("codex");
     const daemon = createDaemonServer({
       port: 0,
+      staticDir: webDistDir,
       gitOptions: { env: { GIT_CONFIG_GLOBAL: "/dev/null" } },
       adapterOptions: { shimCliPath },
     });
     daemons.push(daemon);
     const port = await daemon.start(0);
     const baseUrl = `http://127.0.0.1:${port}`;
+    daemon.adapters.get("codex").injectHooks(repoDir, { shimCliPath });
 
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     const wsEvents: WsEventEnvelope[] = [];
@@ -103,222 +91,84 @@ describe.runIf(process.env.SWARM_REAL_CLI_SMOKE === "1")("Real CLI Hook E2E Smok
     });
     await once(socket, "open");
     socket.send(JSON.stringify({ type: "subscribe" }));
-    const pong = once(socket, "pong");
-    socket.send(JSON.stringify({ type: "ping" }));
-    await pong;
-
-    const profile = daemon.db.createProfile({
-      name: `Real ${cliType}`,
-      cliType,
-      binaryPath,
-      tier: "T2_BUILDER",
-    });
-    const team = daemon.db.createTeam({
-      name: `Real ${cliType} Team`,
-      repoPath: repoDir,
-      baseBranch: "main",
-    });
-
-    const createMemberRes = await fetch(`${baseUrl}/api/teams/${team.id}/members`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ profileId: profile.id, name: `${cliType}-worker`, role: "BUILDER" }),
-    });
-    expect(createMemberRes.status).toBe(201);
-    const member = (await createMemberRes.json()) as { id: string; worktreePath: string };
-
-    const taskRes = await fetch(`${baseUrl}/api/teams/${team.id}/tasks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: "Read marker and write output.txt",
-        specMarkdown: "Read marker.txt and write output.txt",
-        allowedPaths: ["output.txt"],
-        verifyCommand: "test -s output.txt",
-      }),
-    });
-    expect(taskRes.status).toBe(201);
-    const task = (await taskRes.json()) as { id: string };
-
-    const assignRes = await fetch(`${baseUrl}/api/tasks/${task.id}/assign`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ memberId: member.id }),
-    });
-    expect(assignRes.status).toBe(200);
-
-    // Queue a Mailbox message so first Stop returns synchronous continuation (Turn 2)
-    const mailRes = await fetch(`${baseUrl}/api/teams/${team.id}/mailbox`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        toMemberId: member.id,
-        taskId: task.id,
-        content: "Append STAGE_2 on a new line to output.txt, then stop.",
-      }),
-    });
-    expect(mailRes.status).toBe(201);
-
-    const token = daemon.webhookEngine.getToken(member.id)!;
-    const hookConfigPath = daemon.adapters.get(cliType).injectHooks(member.worktreePath, { shimCliPath });
-    const env = buildMemberEnv(profile, member.id, token, baseUrl, member.worktreePath, { shimCliPath });
-
-    return { daemon, profile, team, member, task, socket, wsEvents, hookConfigPath, env, baseUrl };
-  }
-
-  it("runs real codex CLI with injected .codex/hooks.json and synchronous Stop continuation", async () => {
-    expect(existsSync(CODEX_BIN)).toBe(true);
-    const { daemon, team, member, task, socket, wsEvents, hookConfigPath, env } =
-      await setupSmokeEnv("codex", CODEX_BIN);
 
     try {
-      expect(existsSync(hookConfigPath)).toBe(true);
-      const hooksJson = JSON.parse(readFileSync(hookConfigPath, "utf8"));
-      expect(hooksJson.hooks.SessionStart[0].hooks[0].command).toContain("hook codex");
-
-      const prompt =
-        "Read marker.txt using a shell command and write its exact contents to output.txt, then stop.";
-      const result = await runCliProcess(
-        CODEX_BIN,
+      const prompt = "Read marker.txt using a shell command and write its exact contents to output.txt, then stop.";
+      const result = await runWrappedCli(
         [
+          "--daemon", baseUrl,
+          "--cli", "codex",
+          "--repo", repoDir,
+          "--requirement", prompt,
+          "--",
+          CODEX_BIN,
           "exec",
-          "--enable",
-          "hooks",
-          "--dangerously-bypass-hook-trust",
           "--dangerously-bypass-approvals-and-sandbox",
           "--ephemeral",
-          "-C",
-          member.worktreePath,
           prompt,
         ],
-        member.worktreePath,
-        env,
+        repoDir,
         120_000,
       );
-
       expect(result.code, `codex exited ${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
 
-      const lifecycleEvents = daemon.db.listLifecycleEvents(team.id, member.id);
-      const kinds = lifecycleEvents.map(e => e.eventKind);
-      const states = wsEvents
-        .filter(
-          (e): e is Extract<WsEventEnvelope, { type: "member.state_changed" }> =>
-            e.type === "member.state_changed" && e.memberId === member.id,
-        )
-        .map(e => e.nextState);
-
-      console.info("[codex smoke] event kinds:", kinds);
-      console.info("[codex smoke] lifecycle states:", states);
-      console.info(
-        "[codex smoke] stop decisions:",
-        lifecycleEvents.filter(e => e.eventKind === "stop").map(e => e.decisionAction),
+      const runs = daemon.db.listRuns();
+      expect(runs).toHaveLength(1);
+      const detail = RunDetailResponseSchema.parse(
+        await (await fetch(`${baseUrl}/api/runs/${runs[0].id}`)).json(),
       );
-      console.info("[codex smoke] member lastError:", daemon.db.getMember(member.id)?.lastError);
-
-      expect(kinds, `No hooks received.\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toContain("session_start");
-      if (lifecycleEvents.some(e => e.eventKind === "turn_start")) {
-        expect(kinds).toContain("turn_start");
-      }
-      expect(kinds).toContain("pre_tool_use");
-      expect(kinds).toContain("post_tool_use");
-      expect(kinds.filter(k => k === "stop").length).toBeGreaterThanOrEqual(2);
-
-      // First Stop must have returned synchronous continuation ("continue" -> codex {"decision":"block"}),
-      // and final Stop must allow transition to IDLE.
-      const stopDecisions = lifecycleEvents.filter(e => e.eventKind === "stop").map(e => e.decisionAction);
-      expect(stopDecisions[0]).toBe("continue");
-      expect(stopDecisions[stopDecisions.length - 1]).toBe("allow");
-
-      expect(states).toContain("READY");
-      expect(states).toContain("WORKING");
-      expect(states).toContain("TOOL_ACTIVE");
-      expect(states).toContain("VERIFYING_STOP");
-      expect(states[states.length - 1]).toBe("IDLE");
-
-      const outputFile = readFileSync(join(member.worktreePath, "output.txt"), "utf8");
-      expect(outputFile).toContain("REAL_HOOK_42");
-      expect(outputFile).toContain("STAGE_2");
-      expect(daemon.db.getTask(task.id)?.status).toBe("DONE");
+      expect(detail.run.status).toBe("COMPLETED");
+      expect(detail.run.progressPct).toBe(100);
+      expect(detail.run.activeMemberCount).toBe(0);
+      expect(readFileSync(join(repoDir, "output.txt"), "utf8")).toContain("REAL_HOOK_42");
+      await waitFor(
+        () => wsEvents.some(e => e.type === "run.updated" && e.run.status === "COMPLETED"),
+        "WS COMPLETED event",
+      );
     } finally {
       socket.close();
     }
   }, 150_000);
 
-  it("runs real agy CLI with injected .agents/hooks.json and synchronous Stop continuation", async () => {
+  it("wraps real agy CLI via swarm-it run with injected hooks and zero manual setup", async () => {
     expect(existsSync(AGY_BIN)).toBe(true);
-    const { daemon, team, member, task, socket, wsEvents, hookConfigPath, env } =
-      await setupSmokeEnv("agy", AGY_BIN);
+    const repoDir = setupRepo("agy");
+    const daemon = createDaemonServer({
+      port: 0,
+      staticDir: webDistDir,
+      gitOptions: { env: { GIT_CONFIG_GLOBAL: "/dev/null" } },
+      adapterOptions: { shimCliPath },
+    });
+    daemons.push(daemon);
+    const port = await daemon.start(0);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    daemon.adapters.get("agy").injectHooks(repoDir, { shimCliPath });
 
-    try {
-      expect(existsSync(hookConfigPath)).toBe(true);
-      const hooksJson = JSON.parse(readFileSync(hookConfigPath, "utf8"));
-      expect(hooksJson["swarm-it"].SessionStart[0].command).toContain("hook agy");
-
-      const prompt =
-        "Read marker.txt and write its exact contents to output.txt, then stop.";
-      const result = await runCliProcess(
+    const prompt = "Read marker.txt and write its exact contents to output.txt, then stop.";
+    const result = await runWrappedCli(
+      [
+        "--daemon", baseUrl,
+        "--cli", "agy",
+        "--repo", repoDir,
+        "--requirement", prompt,
+        "--",
         AGY_BIN,
-        [
-          "-p",
-          prompt,
-          "--no-server",
-          "--model",
-          "gemini-4-hydrogen-low",
-          "--dangerously-skip-permissions",
-          "--mode",
-          "auto",
-          "--new-project",
-          "--print-timeout",
-          "60s",
-        ],
-        member.worktreePath,
-        env,
-        90_000,
-      );
+        "-p", prompt,
+        "--no-server",
+        "--model", "gemini-4-hydrogen-low",
+        "--dangerously-skip-permissions",
+        "--mode", "auto",
+        "--new-project",
+        "--print-timeout", "60s",
+      ],
+      repoDir,
+      120_000,
+    );
 
-      if (result.authBlocked) {
-        throw new Error(
-          `agy CLI is not authenticated on this host (failed fast instead of waiting for OAuth login).\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
-        );
-      }
-
-      expect(result.code, `agy exited ${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
-
-      const lifecycleEvents = daemon.db.listLifecycleEvents(team.id, member.id);
-      const kinds = lifecycleEvents.map(e => e.eventKind);
-      const states = wsEvents
-        .filter(
-          (e): e is Extract<WsEventEnvelope, { type: "member.state_changed" }> =>
-            e.type === "member.state_changed" && e.memberId === member.id,
-        )
-        .map(e => e.nextState);
-
-      console.info("[agy smoke] event kinds:", kinds);
-      console.info("[agy smoke] lifecycle states:", states);
-      console.info(
-        "[agy smoke] stop decisions:",
-        lifecycleEvents.filter(e => e.eventKind === "stop").map(e => e.decisionAction),
-      );
-
-      expect(kinds, `No hooks received.\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toContain("session_start");
-      if (lifecycleEvents.some(e => e.eventKind === "turn_start")) {
-        expect(kinds).toContain("turn_start");
-      }
-      expect(kinds).toContain("pre_tool_use");
-      expect(kinds).toContain("post_tool_use");
-      expect(kinds.filter(k => k === "stop").length).toBeGreaterThanOrEqual(2);
-
-      const stopDecisions = lifecycleEvents.filter(e => e.eventKind === "stop").map(e => e.decisionAction);
-      expect(stopDecisions[0]).toBe("continue");
-      expect(stopDecisions[stopDecisions.length - 1]).toBe("allow");
-
-      expect(states[states.length - 1]).toBe("IDLE");
-      const outputFile = readFileSync(join(member.worktreePath, "output.txt"), "utf8");
-      expect(outputFile).toContain("REAL_HOOK_42");
-      expect(outputFile).toContain("STAGE_2");
-      expect(daemon.db.getTask(task.id)?.status).toBe("DONE");
-    } finally {
-      socket.close();
-    }
+    expect(result.code, `agy exited ${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
+    const runs = daemon.db.listRuns();
+    expect(runs).toHaveLength(1);
+    expect(runs[0].status).toBe("COMPLETED");
+    expect(readFileSync(join(repoDir, "output.txt"), "utf8")).toContain("REAL_HOOK_42");
   }, 150_000);
 });

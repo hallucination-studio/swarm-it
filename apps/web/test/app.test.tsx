@@ -1,12 +1,26 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { AgentProfile, ProbeReport, Task, Team, TeamMember, WsEventEnvelope } from "@swarm-it/protocol";
+import type {
+  FalsificationEntry,
+  FrontierNode,
+  NodeProposal,
+  RunDetailResponse,
+  RunEventRecord,
+  RunInsights,
+  RunMember,
+  TeamRun,
+  TokenUsage,
+  WsEventEnvelope,
+} from "@swarm-it/protocol";
 import App from "../src/App";
-import { taskWaves } from "../src/components/TeamDagTab";
 import { mockSockets, MockSocket } from "./socket";
 
 const terminal = vi.hoisted(() => ({
-  write: vi.fn(), fit: vi.fn(), dispose: vi.fn(), unsubscribe: vi.fn(),
+  write: vi.fn(),
+  reset: vi.fn(),
+  fit: vi.fn(),
+  dispose: vi.fn(),
+  unsubscribe: vi.fn(),
   input: undefined as ((data: string) => void) | undefined,
 }));
 
@@ -17,6 +31,7 @@ vi.mock("@xterm/xterm", () => ({
     open = vi.fn();
     loadAddon = vi.fn();
     write = terminal.write;
+    reset = terminal.reset;
     dispose = terminal.dispose;
     onData(callback: (data: string) => void) {
       terminal.input = callback;
@@ -26,39 +41,235 @@ vi.mock("@xterm/xterm", () => ({
 }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit = terminal.fit; } }));
 
-const timestamp = "2026-10-11T12:30:00Z";
-const dates = { createdAt: timestamp, updatedAt: timestamp };
-const team: Team = { ...dates, name: "Platform", id: "t", repoPath: "/repo", baseBranch: "main", status: "ACTIVE" };
-const profile: AgentProfile = {
-  ...dates, name: "Primary", id: "p", tier: "T2_BUILDER", cliType: "codex", binaryPath: "/bin/codex",
-  args: [], env: {}, probeStatus: "UNPROBED", passRate: 0,
-};
-const report: ProbeReport = {
-  profileId: "p", status: "TOOL_UNSTABLE", steps: { readOk: true, editOk: false, hookOk: true },
-  totalDurationMs: 985, firstTokenLatencyMs: 100, error: "Edit failed", probedAt: timestamp,
-};
-const member: TeamMember = {
-  ...dates, id: "m", teamId: "t", profileId: "p", name: "Ada", role: "BUILDER", lifecycleState: "IDLE",
-  strikeCount: 1, continuationCount: 0, maxContinuationTurns: 20, toolErrorCount: 0, worktreePath: "/repo/ada",
-};
-function task(id: string, dependsOn: string[] = []): Task {
-  return { ...dates, id, title: id, teamId: "t", dependsOn, specMarkdown: "Implement", allowedPaths: ["src"],
-    verifyCommand: "pnpm test", status: "PENDING" };
+const timestamp = "2026-12-29T08:30:00Z";
+
+function tokens(overrides: Partial<TokenUsage> = {}): TokenUsage {
+  const inputTokens = overrides.inputTokens ?? 0;
+  const outputTokens = overrides.outputTokens ?? 0;
+  const cacheReadTokens = overrides.cacheReadTokens ?? 0;
+  const cacheWriteTokens = overrides.cacheWriteTokens ?? 0;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens: overrides.totalTokens ?? (inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens),
+  };
 }
-const tasks = [task("Ship", ["Compile", "Plan"]), task("Plan"), task("Compile", ["Plan"])];
-const diff = {
-  memberId: "m", branchName: "feature/ada", baseBranch: "main", aheadCommits: 2,
-  files: [{ path: "src/a", status: "M" }, { path: "src/b", status: "A" }, { path: "src/c", status: "D" }],
-  unifiedDiff: "@@ -1 +1 @@\n-old line\n+new line",
+
+function makeRun(overrides: Partial<TeamRun> = {}): TeamRun {
+  return {
+    id: "run-1",
+    title: "Refactor auth middleware",
+    requirement: "Refactor auth middleware and add integration tests",
+    repoPath: "/repo",
+    baseBranch: "main",
+    integrationBranch: null,
+    cliType: "codex",
+    workerClis: ["codex"],
+    profiles: [],
+    gateZeroDecision: null,
+    enableHedging: true,
+    mode: "EXPLORE_OR",
+    maxConcurrency: 4,
+    candidateCount: 3,
+    verifyCommand: "pnpm test",
+    requireHumanApproval: true,
+    rootNodeId: "node-or-1",
+    status: "AWAITING_HUMAN",
+    progressPct: 45,
+    totalNodes: 3,
+    completedNodes: 1,
+    readyNodes: 2,
+    activeMemberCount: 1,
+    totalMemberCount: 3,
+    peakConcurrentMembers: 3,
+    circuitBreakCount: 1,
+    autoEscalationCount: 1,
+    falsificationCount: 1,
+    hedgedPulseCount: 0,
+    tokenUsage: tokens({ inputTokens: 1200, outputTokens: 450, cacheReadTokens: 800, cacheWriteTokens: 50, totalTokens: 2500 }),
+    setupDurationMs: 1250,
+    parallelDurationMs: 5400,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    ...overrides,
+  };
+}
+
+function makeNode(overrides: Partial<FrontierNode> = {}): FrontierNode {
+  return {
+    id: "node-or-1",
+    runId: "run-1",
+    parentNodeId: null,
+    kind: "OR",
+    status: "AWAITING_ADJUDICATION",
+    title: "Explore Auth Architecture",
+    prompt: "Compare competing auth designs",
+    depth: 0,
+    orderIndex: 0,
+    dependsOnNodeIds: [],
+    contract: {
+      interfaceSpec: "export interface SessionValidator {}",
+      allowedPaths: ["src/auth/**"],
+      forbiddenPaths: [],
+      verifyCommand: "pnpm test",
+      readOnly: false,
+      maxToolCalls: 25,
+      maxErrorStreak: 4,
+    },
+    candidateCount: 2,
+    spawnedCandidates: 2,
+    requireHumanApproval: true,
+    winningProposalId: null,
+    adjudicationRationale: null,
+    attemptCount: 0,
+    maxAttempts: 2,
+    autoEscalated: false,
+    baseBranch: "main",
+    branchName: "swarm/run-1/root",
+    worktreePath: null,
+    commitSha: null,
+    mergedIntoParent: false,
+    summary: null,
+    lastOracle: null,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+function makeProposal(overrides: Partial<NodeProposal> = {}): NodeProposal {
+  return {
+    id: "prop-1",
+    runId: "run-1",
+    nodeId: "node-or-1",
+    memberId: "m-explorer",
+    cliType: "codex",
+    lens: "Contract-First & Low-Coupling",
+    title: "Stateless Ed25519 Token Verifier",
+    summary: "Zero shared DB lock during token verification",
+    contractSpec: "export interface Verifier {}",
+    verifyCommand: "pnpm test",
+    couplingScore: 9.6,
+    proposedSlices: [
+      {
+        key: "core",
+        title: "Verifier Core",
+        prompt: "Build verifier",
+        allowedPaths: ["src/auth/**"],
+        forbiddenPaths: [],
+        dependsOn: [],
+      },
+    ],
+    changedFiles: ["src/auth/spike.ts"],
+    diffSummary: "+22 -0",
+    worktreePath: "/repo/.swarm-it/worktrees/prop-1",
+    branchName: "swarm/run-1/prop-1",
+    commitSha: "abc111",
+    oracleResult: null,
+    judgeScore: null,
+    judgeCritique: null,
+    status: "SUBMITTED",
+    createdAt: timestamp,
+    ...overrides,
+  };
+}
+
+function makeMember(overrides: Partial<RunMember> = {}): RunMember {
+  return {
+    id: "m-explorer",
+    runId: "run-1",
+    nodeId: "node-or-1",
+    pulseKind: "EXPLORE",
+    lens: "Contract-First & Low-Coupling",
+    name: "or-c1",
+    role: "EXPLORER",
+    cliType: "codex",
+    model: "gpt-5",
+    status: "COMPLETED",
+    currentWork: "Spiked Ed25519 verifier",
+    currentTool: null,
+    worktreePath: null,
+    branchName: null,
+    nativeSessionId: null,
+    pid: null,
+    tokenUsage: tokens({ inputTokens: 500, outputTokens: 200, cacheReadTokens: 300, totalTokens: 1000 }),
+    turnCount: 2,
+    toolCallCount: 4,
+    errorCount: 0,
+    repeatedErrorStreak: 0,
+    circuitBreakReason: null,
+    startedAt: timestamp,
+    updatedAt: timestamp,
+    ...overrides,
+  };
+}
+
+function makeInsights(runId: string, overrides: Partial<RunInsights> = {}): RunInsights {
+  return {
+    runId,
+    peakConcurrentMembers: 3,
+    readyFrontierWidth: 2,
+    orNodeCount: 1,
+    andNodeCount: 0,
+    leafNodeCount: 1,
+    oraclePassCount: 1,
+    oracleFailCount: 1,
+    circuitBreakCount: 1,
+    autoEscalationCount: 1,
+    falsificationPrunedCount: 1,
+    hedgedPulseCount: 0,
+    avgTokensPerCompletedNode: 1250,
+    cacheHitRatio: 0.4,
+    outputToInputRatio: 0.375,
+    errorRate: 0.05,
+    setupSharePct: 18,
+    recommendations: [
+      {
+        id: "rec-1",
+        severity: "info",
+        title: "Attention loops intercepted",
+        detail: "1 poisoned pulse reset into clean context.",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+const ledgerEntry: FalsificationEntry = {
+  id: "led-1",
+  runId: "run-1",
+  nodeId: "node-or-1",
+  memberId: "m-worker",
+  source: "CIRCUIT_BREAKER",
+  hypothesis: "Global session table lock",
+  evidence: "4 consecutive deadlock timeouts under load",
+  constraintRule: "Do not introduce a global session lock; verify statelessly.",
+  createdAt: timestamp,
 };
-const message = { id: "msg", teamId: "t", toMemberId: "m", content: "Check files", taskId: "Plan", hopCount: 4, createdAt: timestamp };
-const detail = { team, members: [member], tasks };
+
+const runEvent: RunEventRecord = {
+  id: "ev-1",
+  runId: "run-1",
+  nodeId: "node-or-1",
+  memberId: "m-worker",
+  kind: "pre_tool_use",
+  summary: "Editing auth.ts",
+  currentWork: "Running edit_file: src/auth.ts",
+  toolName: "edit_file",
+  decisionAction: "allow",
+  tokenDelta: tokens({ inputTokens: 100, outputTokens: 50, totalTokens: 150 }),
+  durationMs: 420,
+  createdAt: timestamp,
+};
 
 let routes: Record<string, unknown>;
 const request = vi.fn(async (url: string, init: RequestInit) => {
   const key = init.method + " " + url;
   if (!(key in routes)) throw new Error("Unexpected request " + key);
-  const result = routes[key];
+  const result = await routes[key];
   if (result instanceof Response) return result;
   if (result === null) return new Response(null, { status: 204 });
   return Response.json(result);
@@ -69,30 +280,59 @@ beforeEach(() => {
   mockSockets();
   vi.stubEnv("VITE_DAEMON_URL", "");
   vi.stubGlobal("fetch", request);
+  const run = makeRun();
+  const rootNode = makeNode();
+  const prop1 = makeProposal();
+  const explorer = makeMember();
+  const worker = makeMember({
+    id: "m-worker",
+    name: "Auth Builder",
+    pulseKind: "IMPLEMENT",
+    role: "BUILDER",
+    status: "TOOL_ACTIVE",
+    currentWork: "Editing src/auth.ts",
+    currentTool: "edit_file",
+    worktreePath: "/repo/.worktrees/worker",
+    branchName: "swarm/worker",
+    pid: 42,
+    tokenUsage: tokens({ inputTokens: 700, outputTokens: 250, cacheReadTokens: 500, cacheWriteTokens: 50, totalTokens: 1500 }),
+    turnCount: 2,
+    toolCallCount: 6,
+    errorCount: 1,
+  });
+  const detail: RunDetailResponse = {
+    run,
+    nodes: [rootNode],
+    proposals: [prop1],
+    ledger: [ledgerEntry],
+    members: [explorer, worker],
+    events: [runEvent],
+    insights: makeInsights(run.id),
+  };
   routes = {
-    "GET /api/health": { ok: true, uptimeMs: 5, version: "1" },
-    "GET /api/teams": [team],
-    "GET /api/profiles": [profile],
-    "GET /api/teams/t": detail,
-    "GET /api/teams/t/mailbox": [message],
-    "GET /api/teams/t/events": [{
-      id: "e", teamId: "t", memberId: "m", eventKind: "pre_tool_use", stateBefore: "WORKING",
-      stateAfter: "TOOL_ACTIVE", decisionAction: "deny", boundaryViolation: true, createdAt: timestamp,
-    }],
-    "GET /api/profiles/p/scorecard": {
-      profileId: "p", totalTasks: 12, completedTasks: 10, firstPassCount: 9, firstPassRate: 0.75,
-      boundaryViolations: 1, escalationCount: 2, avgDurationMs: 678,
+    "GET /api/health": { ok: true, uptimeMs: 5, version: "0.2.0" },
+    "GET /api/runs": { runs: [run] },
+    "GET /api/runs/run-1": detail,
+    "GET /api/members/m-explorer/output": { memberId: "m-explorer", output: "", byteLength: 0 },
+    "GET /api/members/m-worker/output": { memberId: "m-worker", output: "", byteLength: 0 },
+    "GET /api/members/m-worker/diff": {
+      memberId: "m-worker",
+      branchName: "swarm/worker",
+      baseBranch: "main",
+      aheadCommits: 2,
+      files: [{ path: "src/auth.ts", status: "M" }, { path: "test/auth.test.ts", status: "A" }],
+      unifiedDiff: "@@ -1 +1 @@\n-old line\n+new line",
     },
-    "GET /api/members/m/diff": diff,
   };
 });
+
 afterEach(() => {
   cleanup();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
 
-const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole("button", { name }));
 const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 const body = (path: string, method = "POST") => {
   const call = request.mock.calls.find(([url, init]) => url === "/api" + path && init.method === method);
@@ -103,305 +343,244 @@ const emit = (event: WsEventEnvelope) => act(() => MockSocket.instances[0].recei
 
 async function mount() {
   render(<App />);
-  await screen.findByText("Ada", { selector: "strong" });
+  await screen.findByText("Auth Builder", { selector: "strong" });
   const socket = MockSocket.instances[0];
   act(() => socket.open());
   expect(screen.getByText("Connected")).toBeTruthy();
-  expect(socket.frames()).toContainEqual({ type: "subscribe", teamId: "t" });
+  expect(socket.frames()).toContainEqual({ type: "subscribe" });
+  expect(socket.frames()).toContainEqual({ type: "subscribe", runId: "run-1" });
   return socket;
 }
 
-it("navigates all five tabs and tears down terminal listeners and sockets", async () => {
-  const socket = await mount();
-  click("PTY Terminals");
-  await screen.findByLabelText("Prompt for Ada");
-  click("Profiles & Calibration");
-  expect(await screen.findByText("75%")).toBeTruthy();
-  expect(terminal.dispose).toHaveBeenCalledOnce();
-  expect(terminal.unsubscribe).toHaveBeenCalledOnce();
-  click("Worktree Diff & Merge");
-  await screen.findByText("src/a");
-  click("Mailbox & Webhooks");
-  expect(screen.getByText("Check files")).toBeTruthy();
-  click("Team & Task DAG");
-  expect(screen.getByText("Task DAG")).toBeTruthy();
-  cleanup();
-  expect(socket.readyState).toBe(3);
-});
+it("renders full empty-state AND-OR frontier shell immediately without blocking", async () => {
+  let resolveHealth!: (value: unknown) => void;
+  routes["GET /api/health"] = new Promise(resolve => { resolveHealth = resolve; });
+  routes["GET /api/runs"] = { runs: [] };
 
-it("offers exactly the protocol CLIs, creates, edits and deletes a profile", async () => {
-  const created = { ...profile, id: "pi", cliType: "pi", name: "Scout", binaryPath: "/bin/pi", tier: "T3_SCOUT" };
-  routes["POST /api/profiles"] = { profile: created };
-  routes["GET /api/profiles/pi/scorecard"] = routes["GET /api/profiles/p/scorecard"];
-  routes["PATCH /api/profiles/pi"] = { ...created, name: "Explorer" };
-  routes["DELETE /api/profiles/pi"] = null;
-  await mount();
-  click("Profiles & Calibration");
-  click("Create Profile");
-  expect(within(screen.getByLabelText("CLI type")).getAllByRole("option").map(o => o.textContent)).toEqual(["codex", "agy", "pi"]);
-  fill("Profile name", "Scout");
-  fill("CLI type", "pi");
-  fill("Binary path", "/bin/pi");
-  fill("Tier", "T3_SCOUT");
-  fill("Arguments", "--flag abc");
-  fill("Environment", "LANG=C\nX=a=b");
-  click("Create Profile");
-  const scout = await screen.findByText("Scout");
-  expect(body("/profiles")).toEqual({
-    name: "Scout", cliType: "pi", binaryPath: "/bin/pi", args: ["--flag", "abc"], env: { LANG: "C", X: "a=b" }, tier: "T3_SCOUT",
-  });
-  const panel = within(scout.closest("article")!);
-  fireEvent.click(panel.getByRole("button", { name: "Edit" }));
-  fill("Profile name", "Explorer");
-  click("Save Changes");
-  await screen.findByText("Explorer");
-  expect(body("/profiles/pi", "PATCH")).toMatchObject({ name: "Explorer" });
-  fireEvent.click(panel.getByRole("button", { name: "Delete" }));
-  await waitFor(() => expect(screen.queryByText("Explorer")).toBeNull());
-  body("/profiles/pi", "DELETE");
-});
-
-it("renders probe steps, latency and scorecard, applies the downgrade and accepts live probe reports", async () => {
-  routes["POST /api/profiles/p/probe"] = { report };
-  const unstable = { ...profile, tier: "T3_SCOUT", probeStatus: report.status, probeDetails: report } as const;
-  routes["PATCH /api/profiles/p"] = unstable;
-  await mount();
-  click("Profiles & Calibration");
-  await screen.findByText("Rolling Scorecard");
-  expect((await screen.findAllByRole("cell")).map(cell => cell.textContent)).toEqual(["12", "10", "75%", "1", "2", "678 ms"]);
-  click("Run 15s Calibration Probe");
-  await screen.findByText("TOOL_UNSTABLE");
-  body("/profiles/p/probe");
-  for (const text of ["readOk · Pass", "editOk · Fail", "hookOk · Pass", "Edit failed", /100 ms.*985 ms/, /Downgrade recommended/]) {
-    expect(screen.getByText(text)).toBeTruthy();
-  }
-  click("Apply T3_SCOUT");
-  await screen.findByText("T3_SCOUT applied");
-  expect(body("/profiles/p", "PATCH")).toEqual({ tier: "T3_SCOUT" });
-  emit({ type: "probe.updated", profileId: "p", profile: unstable, report: { ...report, status: "VERIFIED" } });
-  expect(screen.getByText("VERIFIED")).toBeTruthy();
-  expect(screen.queryByText(/Downgrade recommended/)).toBeNull();
-});
-
-it("creates a team and a member, changes subscriptions and excludes stale team events", async () => {
-  const next = { ...team, id: "t2", name: "Core", repoPath: "/core" };
-  routes["POST /api/teams"] = next;
-  routes["GET /api/teams/t2"] = { team: next, members: [], tasks: [] };
-  routes["GET /api/teams/t2/mailbox"] = [];
-  routes["GET /api/teams/t2/events"] = [];
-  routes["POST /api/teams/t2/members"] = { ...member, id: "b", teamId: "t2", name: "Ben", role: "LEAD" };
-  const socket = await mount();
-  click("Create Team");
-  fill("Team name", "Core");
-  fill("Repository path", "/core");
-  click("Create Team");
-  await screen.findByText("Add members from your agent profiles.");
-  expect(body("/teams")).toEqual({ name: "Core", repoPath: "/core", baseBranch: "main" });
-  expect(socket.frames().slice(-2)).toEqual([{ type: "unsubscribe", teamId: "t" }, { type: "subscribe", teamId: "t2" }]);
-  click("Add Member");
-  fill("Member name", "Ben");
-  click("Add Member");
-  await screen.findByText("Ben");
-  expect(body("/teams/t2/members")).toEqual({ name: "Ben", role: "LEAD", profileId: "p" });
-  emit({ type: "task.updated", teamId: "t", task: task("Ignore") });
-  expect(screen.queryByText("Ignore")).toBeNull();
-  emit({ type: "team.updated", team: { ...next, name: "New core" } });
-  expect(screen.getByRole("heading", { name: "New core" })).toBeTruthy();
-  fill("Active team", "t");
-  await screen.findByText("Ada", { selector: "strong" });
-});
-
-it("computes dependency waves, handles cycles and creates tasks with explicit boundaries", async () => {
-  expect(taskWaves([task("x", ["y"]), task("y", ["x"])]).map(([depth]) => depth)).toEqual([Infinity]);
-  routes["POST /api/teams/t/tasks"] = task("Release", ["Plan", "Ship"]);
-  await mount();
-  for (const [index, title] of ["Plan", "Compile", "Ship"].entries()) {
-    const wave = screen.getByText("Wave " + index).closest("section")!;
-    expect(within(wave).getByRole("heading", { name: title })).toBeTruthy();
-  }
-  click("Create Task");
-  fill("Title", "Release");
-  fill("Specification (Markdown)", "Build it");
-  fill("Allowed paths", "apps/web, packages/api\n tests ");
-  fill("Verify command", "pnpm build");
-  fireEvent.click(screen.getByLabelText("Plan"));
-  fireEvent.click(screen.getByLabelText("Ship"));
-  click("Create Task");
-  await screen.findByText("Wave 3");
-  expect(body("/teams/t/tasks")).toEqual({
-    title: "Release", specMarkdown: "Build it", allowedPaths: ["apps/web", "packages/api", "tests"],
-    verifyCommand: "pnpm build", dependsOn: ["Ship", "Plan"],
-  });
-  emit({ type: "task.updated", teamId: "t", task: { ...task("Release", ["Plan"]), status: "DONE" } });
-  expect(screen.queryByText("Wave 3")).toBeNull();
-  expect(within(screen.getByText("Wave 1").closest("section")!).getByRole("heading", { name: "Release" })).toBeTruthy();
-});
-
-it("updates lifecycle badges live and hands an escalated task to the lead", async () => {
-  routes["POST /api/members/m/handoff"] = {
-    escalatedMember: member, leadMember: { ...member, id: "lead", role: "LEAD", name: "Lin" }, task: task("Plan"),
-  };
-  await mount();
-  expect(screen.getByText("IDLE")).toBeTruthy();
-  emit({ type: "member.state_changed", teamId: "t", memberId: "m", previousState: "IDLE", nextState: "WORKING",
-    member: { ...member, lifecycleState: "WORKING" } });
-  expect(screen.getByText("WORKING")).toBeTruthy();
-  expect(screen.queryByText("IDLE")).toBeNull();
-  emit({ type: "member.escalated", teamId: "t", memberId: "m", taskId: "Plan", reason: "Blocked tool", strikeCount: 3 });
-  expect(screen.getByRole("alert").textContent).toContain("3 strikes");
-  expect(screen.getByText("Blocked tool")).toBeTruthy();
-  click("Handoff to T1 Lead");
-  await screen.findByText("Lin", { selector: "strong" });
-  expect(body("/members/m/handoff")).toEqual({ taskId: "Plan" });
-  expect(screen.queryByRole("alert")).toBeNull();
-});
-
-it("fits the PTY, routes chunks to its member only, sends keys and wakes idle members", async () => {
-  routes["POST /api/members/m/wake"] = { ...member, lifecycleState: "WORKING" };
-  routes["POST /api/members/m/input"] = null;
-  const socket = await mount();
-  click("PTY Terminals");
-  await screen.findByLabelText("Prompt for Ada");
-  fireEvent(window, new Event("resize"));
-  expect(terminal.fit).toHaveBeenCalledTimes(2);
-  expect(socket.frames()).toContainEqual({ type: "pty.resize", memberId: "m", cols: 91, rows: 28 });
-  emit({ type: "member.pty_data", teamId: "t", memberId: "other", chunk: "wrong" });
-  emit({ type: "member.pty_data", teamId: "t", memberId: "m", chunk: "hello\r\n" });
-  expect(terminal.write).toHaveBeenCalledExactlyOnceWith("hello\r\n");
-  terminal.input!("k");
-  expect(socket.frames()).toContainEqual({ type: "pty.input", memberId: "m", data: "k" });
-  fill("Prompt for Ada", "resume");
-  click("Wake");
-  await screen.findByText("WORKING");
-  expect(body("/members/m/wake")).toEqual({ message: "resume" });
-  fill("Prompt for Ada", "pwd");
-  click("Send");
-  await waitFor(() => expect(body("/members/m/input")).toEqual({ data: "pwd\r" }));
-  fireEvent.click(screen.getByRole("checkbox", { name: "Ada" }));
-  expect(terminal.dispose).toHaveBeenCalledOnce();
-});
-
-it("shows diff status and highlights, merge conflicts, success SHA and cleanup", async () => {
-  routes["POST /api/members/m/merge"] = Response.json({ message: "Conflict", conflictFiles: ["src/conflicted"] }, { status: 409 });
-  routes["DELETE /api/members/m/worktree"] = null;
-  await mount();
-  click("Worktree Diff & Merge");
-  await screen.findByText("src/a");
-  for (const value of ["src/b", "src/c", "A", "M", "D", /feature\/ada → main/, "2 commits ahead"]) {
-    expect(screen.getByText(value)).toBeTruthy();
-  }
-  expect(screen.getByText("+new line").className).toContain("text-green");
-  expect(screen.getByText("-old line").className).toContain("text-red");
-  expect(screen.getByText("@@ -1 +1 @@").className).toContain("text-cyan");
-  fill("Commit message", "Integrate");
-  click("Merge to Base Branch");
-  await screen.findByText("src/conflicted");
-  expect(body("/members/m/merge")).toEqual({ commitMessage: "Integrate" });
-  routes["POST /api/members/m/merge"] = { merged: true, commitSha: "abc123" };
-  click("Merge to Base Branch");
-  await screen.findByText("abc123");
-  expect(screen.queryByText("src/conflicted")).toBeNull();
-  click("Cleanup Worktree");
-  await screen.findByText("Worktree cleaned up.");
-  body("/members/m/worktree", "DELETE");
-});
-
-it("blocks hop 5, sends hop 4 once, deduplicates live mail and displays lifecycle and webhook details", async () => {
-  const sent = { ...message, id: "msg2", content: "Review" };
-  routes["POST /api/teams/t/mailbox"] = sent;
-  await mount();
-  click("Mailbox & Webhooks");
-  expect(screen.getByText("4 / 4")).toBeTruthy();
-  expect(screen.getByText("WORKING → TOOL_ACTIVE")).toBeTruthy();
-  expect(screen.getByText("Boundary violation")).toBeTruthy();
-  fill("Content", "Review");
-  fill("Task", "Plan");
-  fill("Hop count", "5");
-  click("Send Message");
-  await screen.findByText("Hop count must be between 0 and 4.");
-  expect(request.mock.calls.some(([, init]) => init.method === "POST")).toBe(false);
-  fill("Hop count", "4");
-  click("Send Message");
-  await screen.findByText("Review");
-  expect(body("/teams/t/mailbox")).toEqual({ fromMemberId: null, toMemberId: "m", content: "Review", taskId: "Plan", hopCount: 4 });
-  emit({ type: "mailbox.message", teamId: "t", message: sent });
-  emit({ type: "mailbox.message", teamId: "t", message: { ...sent, id: "msg3", content: "Done" } });
-  expect(screen.getAllByText("Review")).toHaveLength(1);
-  expect(screen.getByText("Done")).toBeTruthy();
-  emit({ type: "webhook.received", teamId: "t", memberId: "m", kind: "stop", decision: { action: "allow" }, timestamp });
-  expect(screen.getByText("allow")).toBeTruthy();
-  expect(screen.getAllByRole("listitem")[0].textContent).toContain("stop");
-});
-
-it("starts and kills the selected member and assigns and updates one task", async () => {
-  const assigned = { ...task("Plan"), assigneeMemberId: "m" };
-  routes["POST /api/members/m/start"] = { member: { ...member, lifecycleState: "READY" } };
-  routes["POST /api/members/m/kill"] = { ...member, lifecycleState: "TERMINATED" };
-  routes["POST /api/tasks/Plan/assign"] = { task: assigned };
-  routes["PATCH /api/tasks/Plan"] = { ...assigned, status: "IN_PROGRESS" };
-  await mount();
-  click("Start");
-  await screen.findByText("READY");
-  body("/members/m/start");
-  const card = within(screen.getByRole("heading", { name: "Plan" }).closest("article")!);
-  fill("Assignee for Plan", "m");
-  fireEvent.click(card.getByRole("button", { name: "Assign" }));
-  await waitFor(() => expect((card.getByLabelText("Assignee for Plan") as HTMLSelectElement).disabled).toBe(false));
-  expect(body("/tasks/Plan/assign")).toEqual({ memberId: "m" });
-  fill("Status for Plan", "IN_PROGRESS");
-  fireEvent.click(card.getByRole("button", { name: "Set status" }));
-  await card.findByText("IN_PROGRESS");
-  expect(body("/tasks/Plan", "PATCH")).toEqual({ status: "IN_PROGRESS" });
-  click("Kill");
-  await screen.findByText("TERMINATED");
-  body("/members/m/kill");
-});
-
-it("retains newer live member and task data when the initial team snapshot arrives late", async () => {
-  let finish!: (response: Response) => void;
-  const snapshot = new Promise<Response>(resolve => { finish = resolve; });
-  request.mockImplementationOnce(async () => Response.json({ ok: true }))
-    .mockImplementationOnce(async () => Response.json([profile]))
-    .mockImplementationOnce(async () => Response.json([team]))
-    .mockImplementationOnce(() => snapshot);
   render(<App />);
-  await screen.findByText("Loading team…");
+
+  expect(screen.getByText("Connecting...")).toBeTruthy();
+  expect(screen.getByLabelText("Requirement")).toBeTruthy();
+  expect(screen.getByLabelText("Execution mode")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Start Run/ })).toBeTruthy();
+  expect(screen.getByText(/0% Overall Progress/)).toBeTruthy();
+  expect(screen.getByText("0 Active Pulses")).toBeTruthy();
+  expect(screen.getByText("0 Total Tokens")).toBeTruthy();
+
+  await act(async () => resolveHealth({ ok: true, version: "0.2.0", uptimeMs: 10 }));
+  await waitFor(() => expect(MockSocket.instances).toHaveLength(1));
   act(() => MockSocket.instances[0].open());
-  emit({ type: "member.state_changed", teamId: "t", memberId: "m", previousState: "IDLE", nextState: "ESCALATED",
-    member: { ...member, lifecycleState: "ESCALATED", lastError: "Verification failed" } });
-  emit({ type: "task.updated", teamId: "t", task: { ...task("Plan"), status: "DONE" } });
-  expect(screen.getByRole("alert").textContent).toContain("Verification failed");
-  finish(Response.json(detail));
-  await screen.findByText("Wave 2");
-  expect(screen.getByText("ESCALATED")).toBeTruthy();
-  expect(screen.getByText("DONE")).toBeTruthy();
-  expect(screen.queryByText("IDLE")).toBeNull();
+  expect(screen.getByText("Connected")).toBeTruthy();
 });
 
-it("renders four independent panes and toggles the layout and visible members", async () => {
-  const members = ["Ada", "Cal", "Sam", "Leo"].map((name, i) => ({ ...member, name, id: "m" + i }));
-  routes["GET /api/teams/t"] = { ...detail, members };
-  const socket = await mount();
-  click("PTY Terminals");
-  await screen.findByLabelText("Prompt for Leo");
-  expect(screen.getAllByRole("article")).toHaveLength(4);
-  expect(socket.frames().filter(f => f.type === "pty.resize").map(f => f.memberId)).toEqual(["m0", "m1", "m2", "m3"]);
-  click("Single column");
-  expect(screen.getByRole("button", { name: "Two columns" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("checkbox", { name: "Cal" }));
-  expect(screen.getAllByRole("article")).toHaveLength(3);
-  emit({ type: "member.pty_data", teamId: "t", memberId: "m1", chunk: "hidden" });
-  emit({ type: "member.pty_data", teamId: "t", memberId: "m2", chunk: "visible" });
-  expect(terminal.write).toHaveBeenCalledExactlyOnceWith("visible");
+it("submits an AND-OR frontier requirement with mode, concurrency, and verifyCommand", async () => {
+  routes["GET /api/runs"] = { runs: [] };
+  const queuedRun = makeRun({
+    id: "run-queued",
+    title: "Build webhook CLI",
+    requirement: "Build webhook CLI",
+    status: "QUEUED",
+    progressPct: 0,
+    totalNodes: 1,
+    completedNodes: 0,
+    activeMemberCount: 0,
+    totalMemberCount: 0,
+    tokenUsage: tokens(),
+  });
+  routes["POST /api/runs"] = {
+    run: queuedRun,
+    rootNode: makeNode({ id: "root-q", runId: "run-queued", status: "READY" }),
+    launchCommand: "swarm-it run --run-id run-queued -- pi",
+  };
+  routes["GET /api/runs/run-queued"] = {
+    run: queuedRun,
+    nodes: [makeNode({ id: "root-q", runId: "run-queued", status: "READY" })],
+    proposals: [],
+    ledger: [],
+    members: [],
+    events: [],
+    insights: makeInsights("run-queued", { peakConcurrentMembers: 0, cacheHitRatio: 0, errorRate: 0, recommendations: [] }),
+  };
+
+  render(<App />);
+  await waitFor(() => expect(MockSocket.instances).toHaveLength(1));
+  act(() => MockSocket.instances[0].open());
+
+  fill("Requirement", "Build webhook CLI");
+  fill("Workspace path", "/workspace/app");
+  fill("Verify command", "pnpm test");
+  fill("CLI runner", "pi");
+  click("Start Run");
+
+  await screen.findByText(/swarm-it run --run-id run-queued -- pi/);
+  expect(body("/runs")).toMatchObject({
+    requirement: "Build webhook CLI",
+    repoPath: "/workspace/app",
+    verifyCommand: "pnpm test",
+    cliType: "pi",
+    mode: "EXPLORE_OR",
+    maxConcurrency: 4,
+    candidateCount: 3,
+  });
+  expect(screen.getByRole("heading", { name: "Build webhook CLI" })).toBeTruthy();
 });
 
-it("shows the daemon's mailbox error and preserves the unsent draft", async () => {
-  routes["POST /api/teams/t/mailbox"] = Response.json({ error: { message: "Recipient unavailable" } }, { status: 400 });
+it("displays AND-OR frontier tree, competing OR proposals, 1-click human adjudication, falsification ledger, and live WS updates", async () => {
   await mount();
-  click("Mailbox & Webhooks");
-  fill("Content", "Keep this draft");
-  click("Send Message");
-  expect((await screen.findByRole("alert")).textContent).toBe("Recipient unavailable");
-  expect(screen.getByDisplayValue("Keep this draft")).toBeTruthy();
-  expect(screen.queryByText("Keep this draft", { selector: "p" })).toBeNull();
+
+  expect(screen.getByText(/Human Checkpoint Active/)).toBeTruthy();
+  expect(screen.getByText("Explore Auth Architecture")).toBeTruthy();
+  expect(screen.getByText("Stateless Ed25519 Token Verifier")).toBeTruthy();
+  expect(screen.getByText("Decoupling 9.6/10")).toBeTruthy();
+  expect(screen.getByText(/Do not introduce a global session lock/)).toBeTruthy();
+  expect(screen.getByText("1 active / 3 pulses")).toBeTruthy();
+  expect(screen.getByText("2,500 Total Tokens")).toBeTruthy();
+
+  // Human clicks "Select Winner & Freeze Contract" on the OR proposal!
+  const selectedProp = makeProposal({ status: "SELECTED" });
+  const spawnedLeaf = makeNode({
+    id: "node-leaf-1",
+    parentNodeId: "node-or-1",
+    kind: "LEAF",
+    status: "RUNNING",
+    title: "Verifier Core",
+  });
+  routes["POST /api/runs/run-1/nodes/node-or-1/adjudicate"] = {
+    node: makeNode({ status: "RUNNING", winningProposalId: "prop-1", adjudicationRationale: "Best decoupling" }),
+    winningProposal: selectedProp,
+    spawnedChildren: [spawnedLeaf],
+    recordedLedger: [],
+  };
+  routes["GET /api/runs/run-1"] = {
+    run: makeRun({ status: "RUNNING", progressPct: 60 }),
+    nodes: [
+      makeNode({ status: "RUNNING", winningProposalId: "prop-1", adjudicationRationale: "Best decoupling" }),
+      spawnedLeaf,
+    ],
+    proposals: [selectedProp],
+    ledger: [ledgerEntry],
+    members: [makeMember()],
+    events: [runEvent],
+    insights: makeInsights("run-1"),
+  };
+
+  click(/Select Winner & Freeze Contract/);
+  await waitFor(() => expect(body("/runs/run-1/nodes/node-or-1/adjudicate")).toMatchObject({
+    winningProposalId: "prop-1",
+  }));
+  await screen.findByText("Verifier Core");
+
+  // Live WS ledger & node updates
+  emit({
+    type: "ledger.created",
+    runId: "run-1",
+    entry: {
+      id: "led-2",
+      runId: "run-1",
+      nodeId: "node-leaf-1",
+      memberId: null,
+      source: "ORACLE_FAILURE",
+      hypothesis: "Missing null check",
+      evidence: "exit 1",
+      constraintRule: "Guard empty bearer header before Ed25519 verify.",
+      createdAt: timestamp,
+    },
+  });
+  expect(await screen.findByText(/Guard empty bearer header/)).toBeTruthy();
+});
+
+it("manages PTY terminals and worktree diffs cleanly", async () => {
+  const socket = await mount();
+  emit({ type: "member.pty_data", runId: "run-1", memberId: "m-worker", chunk: "before\r\n" });
+
+  click("Terminals");
+  const pane = within(await screen.findByRole("article"));
+  expect(pane.getByText("Auth Builder")).toBeTruthy();
+  expect(pane.getByText("PID 42")).toBeTruthy();
+  expect(terminal.write).toHaveBeenCalledExactlyOnceWith("before\r\n");
+
+  terminal.input!("ls");
+  expect(socket.frames()).toContainEqual({ type: "pty.input", memberId: "m-worker", data: "ls" });
+
+  click("Diffs");
+  await screen.findByText("src/auth.ts");
+  expect(screen.getByText("test/auth.test.ts")).toBeTruthy();
+
+  routes["POST /api/runs/run-1/cancel"] = { run: makeRun({ status: "CANCELLED", activeMemberCount: 0 }) };
+  click("Overview");
+  click("Cancel Run");
+  await screen.findByText("CANCELLED");
+  body("/runs/run-1/cancel");
+});
+
+it("copies the visible short-ID commands including apply for a run with an integration branch", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  const run = makeRun({ id: "abcdef12-3456", integrationBranch: "swarm/integration" });
+  routes["GET /api/runs"] = { runs: [makeRun(), run] };
+  routes[`GET /api/runs/${run.id}`] = {
+    run, nodes: [], proposals: [], ledger: [], members: [], events: [], insights: makeInsights(run.id),
+  };
+
+  await mount();
+  fill("Active run", run.id);
+  await screen.findByText("#abcdef12", { ignore: "aside *" });
+  const commands = ["swarm-it status abcdef12", "swarm-it diff abcdef12", "swarm-it apply abcdef12"];
+  for (const command of commands) expect(screen.getByText(command, { selector: "code" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Apply Verified Branch" })).toBeNull();
+  click("Copy CLI");
+  await screen.findByRole("button", { name: "Copied" });
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(commands.join("\n"));
+
+  fill("Active run", "run-1");
+  await screen.findByText("swarm-it status run-1", { selector: "code" });
+  writeText.mockRejectedValueOnce(new Error("Clipboard access denied"));
+  click("Copy CLI");
+  await screen.findByRole("button", { name: "Copy manually" });
+  expect(writeText).toHaveBeenLastCalledWith("swarm-it status run-1\nswarm-it diff run-1");
+});
+
+it("filters archived sessions without changing the active run or its CLI commands", async () => {
+  const active = makeRun();
+  const completed = makeRun({
+    id: "run-2", title: "Ship webhook support", requirement: "Finish billing integration", status: "COMPLETED",
+  });
+  const failed = makeRun({
+    id: "run-3", title: "Fix cache expiry", requirement: "Remove stale entries", status: "FAILED",
+  });
+  routes["GET /api/runs"] = { runs: [active, completed, failed] };
+  await mount();
+
+  const sidebar = within(screen.getByRole("complementary"));
+  const search = sidebar.getByLabelText("Filter sessions");
+  const selectStatus = (name: string) => {
+    fireEvent.click(sidebar.getByRole("button", { name, pressed: false }));
+    expect(sidebar.getByRole("button", { name, pressed: true })).toBeTruthy();
+  };
+  const expectCards = (...visible: TeamRun[]) => {
+    for (const run of [active, completed, failed]) {
+      expect(sidebar.queryByText(run.title) !== null, run.title).toBe(visible.includes(run));
+    }
+  };
+  expect(sidebar.getByRole("button", { name: "All", pressed: true })).toBeTruthy();
+  expectCards(active, completed, failed);
+  fireEvent.change(search, { target: { value: "  InTeGrAtIoN  " } });
+  expectCards(active, completed);
+  selectStatus("Active");
+  expectCards(active);
+  selectStatus("Completed");
+  expectCards(completed);
+  selectStatus("Failed");
+  expectCards();
+  fireEvent.change(search, { target: { value: "" } });
+  expectCards(failed);
+
+  const select = screen.getByLabelText("Active run") as HTMLSelectElement;
+  expect(select.value).toBe(active.id);
+  expect(Array.from(select.options, option => option.value)).toEqual(expect.arrayContaining([active.id, completed.id, failed.id]));
+  expect(screen.getByText("#run-1")).toBeTruthy();
+  expect(screen.getByText("swarm-it status run-1", { selector: "code" })).toBeTruthy();
+  expect(screen.getByText("swarm-it diff run-1", { selector: "code" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Copy CLI" })).toBeTruthy();
+  expect(screen.queryByText(/swarm-it apply/)).toBeNull();
 });

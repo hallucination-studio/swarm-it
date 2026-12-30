@@ -1,43 +1,129 @@
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { accessSync, constants } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
+import type { spawn } from "node-pty";
 import { ZodError } from "zod";
 import {
-  AssignTaskRequestSchema, CreateMemberRequestSchema, CreateProfileRequestSchema,
-  CreateTaskRequestSchema, CreateTeamRequestSchema, DEFAULT_DAEMON_PORT,
-  MemberHandoffRequestSchema, MemberHandoffResponseSchema, MemberInputRequestSchema,
-  MergeWorktreeRequestSchema, SendMailboxMessageRequestSchema, UpdateProfileRequestSchema,
-  UpdateTaskRequestSchema, WakeMemberRequestSchema, type LifecycleState, type Task,
-  type Team, type TeamMember, type WsEventEnvelope,
+  AdjudicateNodeRequestSchema,
+  AdjudicateNodeResponseSchema,
+  ApplyRunResultResponseSchema,
+  CalibrateRouterRequestSchema,
+  CalibrateRouterResponseSchema,
+  CreateFalsificationRequestSchema,
+  CreateRunRequestSchema,
+  CreateRunResponseSchema,
+  DEFAULT_DAEMON_PORT,
+  DeliverNodeRequestSchema,
+  DeliverNodeResponseSchema,
+  EscalateNodeRequestSchema,
+  EscalateNodeResponseSchema,
+  FalsificationEntrySchema,
+  FissionNodeRequestSchema,
+  FissionNodeResponseSchema,
+  HealthResponseSchema,
+  MemberInputRequestSchema,
+  MemberOutputResponseSchema,
+  RouterProfilesResponseSchema,
+  RunDetailResponseSchema,
+  RunDiffResponseSchema,
+  RunListResponseSchema,
+  SubmitProposalRequestSchema,
+  SubmitProposalResponseSchema,
+  type CliType,
+  type MemberStatus,
+  type RunMember,
+  type TeamRun,
+  type WsEventEnvelope,
 } from "@swarm-it/protocol";
 import { AdapterRegistry, type AdapterOptions } from "../adapters/index.js";
-import { DagScheduler, MailboxHopLimitError, MailboxService } from "../dag/index.js";
 import { SwarmDatabase } from "../db/index.js";
-import { PathGuard } from "../guards/index.js";
-import { CalibrationProbeRunner, type ProbeExecutor } from "../probe/index.js";
+import { FrontierScheduler } from "../frontier/index.js";
 import { PtyConflictError, PtySupervisor } from "../pty/index.js";
-import { NotFoundError, WebhookEngine } from "../webhook/index.js";
+import {
+  assertAllowedCliModel,
+  assertAllowedProfiles,
+  calibrateRouterProfiles,
+  discoverLocalProfiles,
+  resolveSafeAgyModel,
+} from "../router/index.js";
+import { NotFoundError, RequestError, WebhookEngine } from "../webhook/index.js";
 import { WorktreeManager, type GitOptions } from "../worktree/index.js";
 import { allowedOrigin, WsHub } from "./ws-hub.js";
 
 export interface DaemonServerOptions {
   dbPath?: string;
   staticDir?: string;
+  enableRootFallbackPage?: boolean;
   port?: number;
   adapterOptions?: AdapterOptions;
   gitOptions?: GitOptions;
-  probeExecutor?: ProbeExecutor;
-  probeTimeoutMs?: number;
-  verifyCommandTimeoutMs?: number;
+  ingestToken?: string;
+  oracleTimeoutMs?: number;
+  pulseTimeoutMs?: number;
+  orQuorumGraceMs?: number;
+  hedgeDelayMs?: number;
+  binaryResolver?: (cliType: CliType) => string | null;
+  ptySpawn?: typeof spawn;
 }
 
 type ById = { Params: { id: string } };
-type ByTeam = { Params: { teamId: string } };
+type ByRunAndNode = { Params: { id: string; nodeId: string } };
 
-class RequestError extends Error {
-  constructor(message: string, readonly statusCode = 400) { super(message); }
+const ACTIVE_MEMBER_STATUSES = new Set<MemberStatus>(["SPAWNING", "ACTIVE", "TOOL_ACTIVE", "WAITING"]);
+
+const ROOT_FALLBACK_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>swarm-it frontier daemon</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem auto; max-width: 680px; padding: 0 1rem; color: #0f172a; line-height: 1.5; }
+    code { background: #f1f5f9; padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.9em; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+    .badge { display: inline-block; background: #dcfce7; color: #166534; padding: 0.2rem 0.6rem; border-radius: 999px; font-weight: 600; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <span class="badge">Daemon Ready</span>
+  <h1>swarm-it AND-OR Frontier Engine</h1>
+  <p>The daemon API and WebSocket hub are running, but the Web UI bundle (<code>apps/web/dist</code>) has not been built or mounted via <code>--static-dir</code>.</p>
+  <pre>pnpm --filter @swarm-it/web build</pre>
+  <p>Inspect API endpoints directly: <a href="/api/health">/api/health</a> · <a href="/api/runs">/api/runs</a></p>
+</body>
+</html>
+`;
+
+function defaultResolveBinary(cliType: CliType): string | null {
+  if (cliType === "generic") return null;
+  if (cliType === "dsh" && process.env.DSH_BIN?.trim()) {
+    try {
+      accessSync(process.env.DSH_BIN.trim(), constants.X_OK);
+      return process.env.DSH_BIN.trim();
+    } catch {
+      // Fall through to PATH scan.
+    }
+  }
+  const pathEnv = process.env.PATH ?? "";
+  const extraDirs = [
+    join(homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ];
+  for (const dir of [...pathEnv.split(delimiter), ...extraDirs]) {
+    if (!dir) continue;
+    const candidate = join(dir, cliType);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Keep scanning PATH entries.
+    }
+  }
+  return null;
 }
 
 function required<T>(entity: T | null, kind: string): T {
@@ -49,264 +135,414 @@ export function createDaemonServer(options: DaemonServerOptions = {}) {
   const startTime = Date.now();
   const app = Fastify();
   const db = new SwarmDatabase(options.dbPath);
+  db.reconcileStaleProcesses();
+
   const adapters = new AdapterRegistry();
-  const pathGuard = new PathGuard();
-  const dagScheduler = new DagScheduler(db);
-  const mailboxService = new MailboxService(db);
   const worktreeManager = new WorktreeManager(options.gitOptions);
   let port = options.port ?? DEFAULT_DAEMON_PORT;
   const getDaemonUrl = () => "http://127.0.0.1:" + port;
-  const emitEvent = (event: WsEventEnvelope) => wsHub.broadcast(event);
-  const onStateChanged = (member: TeamMember, previousState: LifecycleState) => emitEvent({
-    type: "member.state_changed", teamId: member.teamId, memberId: member.id, member,
-    previousState, nextState: member.lifecycleState,
-  });
+  const emitEvent = (event: WsEventEnvelope): void => wsHub.broadcast(event);
+  const resolveBinary = options.binaryResolver ?? defaultResolveBinary;
+
+  function defaultLaunchArgs(cliType: CliType, memberId: string, _sessionContext?: string): string[] | undefined {
+    const member = db.getMember(memberId);
+    assertAllowedCliModel(cliType, member?.model);
+    if (options.binaryResolver !== undefined) return undefined;
+    switch (cliType) {
+      case "codex": {
+        const effort = member?.effort ?? "high";
+        return [
+          "exec",
+          ...(member?.model ? ["-m", member.model] : []),
+          "-c",
+          `model_reasoning_effort="${effort}"`,
+          "--skip-git-repo-check",
+          "--dangerously-bypass-approvals-and-sandbox",
+          "--color",
+          "never",
+        ];
+      }
+      case "agy": {
+        const safeModel = resolveSafeAgyModel(member?.model, member?.effort);
+        const effort = member?.effort ?? "medium";
+        return [
+          "--no-server",
+          "--dangerously-skip-permissions",
+          "--model",
+          safeModel,
+          "--effort",
+          effort,
+          "--new-project",
+        ];
+      }
+      case "dsh": {
+        return [
+          "--profile",
+          "headless",
+          "--permission-mode",
+          "workspace-write",
+          "--approval-policy",
+          "never",
+        ];
+      }
+      case "pi": {
+        const args = ["-p", "--no-session", "--no-skills"];
+        if (member?.model) args.push("--model", member.model);
+        if (member?.effort) {
+          args.push("--thinking", member.effort === "none" ? "off" : member.effort);
+        }
+        return args;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  let scheduler: FrontierScheduler;
+
   const webhookEngine = new WebhookEngine({
-    db, adapters, pathGuard, dagScheduler, mailboxService, emitEvent,
-    gitOptions: options.gitOptions, verifyCommandTimeoutMs: options.verifyCommandTimeoutMs,
+    db,
+    adapters,
+    emitEvent,
+    getInitialPrompt: (id): string | undefined => ptySupervisor.getInitialPrompt(id),
+    getSessionContext: (id): string | undefined => ptySupervisor.getSessionContext(id),
+    onCircuitBreak: (memberId, reason) => scheduler.tripCircuitBreaker(memberId, reason),
+    onLastAssistantMessage: (memberId, text) => scheduler.recordLastAssistantMessage(memberId, text),
+    ingestToken: options.ingestToken,
   });
-  const ptySupervisor = new PtySupervisor({
-    db, adapters, getDaemonUrl, adapterOptions: options.adapterOptions, onStateChanged,
+
+  const ptySupervisor: PtySupervisor = new PtySupervisor({
+    db,
+    adapters,
+    getDaemonUrl,
+    adapterOptions: options.adapterOptions,
+    ptySpawn: options.ptySpawn,
     getMemberToken: id => webhookEngine.getToken(id) ?? webhookEngine.issueToken(id),
-    onPtyData: (teamId, memberId, chunk) => emitEvent({ type: "member.pty_data", teamId, memberId, chunk }),
+    onPtyData: (runId, memberId, chunk) => emitEvent({ type: "member.pty_data", runId, memberId, chunk }),
+    onMemberUpdated: member => emitEvent({ type: "member.updated", runId: member.runId, member }),
+    onRunUpdated: run => emitEvent({ type: "run.updated", run, insights: webhookEngine.computeRunInsights(run.id) }),
+    onMemberExited: (runId, memberId, exitCode) => {
+      void scheduler.handlePulseExit(runId, memberId, exitCode);
+    },
   });
-  const wsHub = new WsHub(app.server, ptySupervisor);
-  const probeRunner = new CalibrationProbeRunner({
-    db, adapters, webhookEngine, getDaemonUrl, emitEvent, adapterOptions: options.adapterOptions,
-    timeoutMs: options.probeTimeoutMs, probeExecutor: options.probeExecutor,
+
+  scheduler = new FrontierScheduler({
+    db,
+    ptySupervisor,
+    worktreeManager,
+    emitEvent,
+    issueMemberToken: id => webhookEngine.getToken(id) ?? webhookEngine.issueToken(id),
+    computeInsights: runId => webhookEngine.computeRunInsights(runId),
+    resolveBinary,
+    buildLaunchArgs: defaultLaunchArgs,
+    getDaemonUrl,
+    dbPath: options.dbPath,
+    gitOptions: options.gitOptions,
+    oracleTimeoutMs: options.oracleTimeoutMs,
+    pulseTimeoutMs: options.pulseTimeoutMs,
+    orQuorumGraceMs: options.orQuorumGraceMs,
+    hedgeDelayMs: options.hedgeDelayMs,
+    hasCustomBinaryResolver: options.binaryResolver !== undefined,
   });
+
+  const wsHub: WsHub = new WsHub(app.server, ptySupervisor, db);
 
   app.register(cors, {
     origin: (origin, callback) => callback(null, allowedOrigin(origin)),
     methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
   });
-  if (options.staticDir) app.register(fastifyStatic, { root: resolve(options.staticDir) });
+
+  if (options.staticDir) {
+    app.register(fastifyStatic, { root: resolve(options.staticDir) });
+    app.setNotFoundHandler((req, reply) => {
+      const pathname = req.url.split("?")[0];
+      if (
+        (req.method === "GET" || req.method === "HEAD")
+        && pathname !== "/api"
+        && !pathname.startsWith("/api/")
+        && pathname !== "/ws"
+      ) {
+        return reply.sendFile("index.html");
+      }
+      return reply.code(404).send({ message: `Route ${req.method}:${req.url} not found` });
+    });
+  } else if (options.enableRootFallbackPage) {
+    app.get("/", async (_req, reply) => reply.type("text/html; charset=utf-8").send(ROOT_FALLBACK_HTML));
+  }
 
   app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
     let status = error.statusCode ?? 500;
-    if (error instanceof ZodError || error instanceof MailboxHopLimitError) status = 400;
+    if (error instanceof ZodError) status = 400;
     if (error instanceof PtyConflictError || /FOREIGN KEY constraint failed/.test(error.message)) status = 409;
     reply.code(status).send({ message: status >= 500 ? "Internal server error" : error.message });
   });
 
-  const profile = (id: string) => required(db.getProfile(id), "profile");
-  const team = (id: string) => required(db.getTeam(id), "team");
-  const member = (id: string) => required(db.getMember(id), "member");
-  const task = (id: string) => required(db.getTask(id), "task");
-  const taskUpdated = (task: Task) => emitEvent({ type: "task.updated", teamId: task.teamId, task });
-  function setLead(teamId: string, leadMemberId: string) {
-    emitEvent({ type: "team.updated", team: db.updateTeam(teamId, { leadMemberId }) });
-  }
-  function checkMember(teamId: string, id?: string | null) {
-    if (id != null && member(id).teamId !== teamId) throw new RequestError("Member belongs to another team");
-  }
+  const runById = (id: string) => required(db.getRun(id), "run");
+  const memberById = (id: string) => required(db.getMember(id), "member");
 
-  app.get("/api/health", async () => ({ ok: true, version: "0.1.0", uptimeMs: Date.now() - startTime }));
-  app.get("/api/profiles", async () => db.listProfiles());
-  app.post("/api/profiles", async (req, reply) => {
-    const created = db.createProfile(CreateProfileRequestSchema.parse(req.body));
-    return reply.code(201).send(created);
-  });
-  app.patch<ById>("/api/profiles/:id", async req =>
-    db.updateProfile(profile(req.params.id).id, UpdateProfileRequestSchema.parse(req.body)));
-  app.delete<ById>("/api/profiles/:id", async (req, reply) => {
-    if (!db.deleteProfile(req.params.id)) throw new NotFoundError("Unknown profile");
-    return reply.code(204).send();
-  });
-  app.post<ById>("/api/profiles/:id/probe", async req => probeRunner.run(req.params.id));
-  app.get<ById>("/api/profiles/:id/scorecard", async req => db.getProfileScorecard(profile(req.params.id).id));
+  // 1. GET /api/health
+  app.get("/api/health", async () =>
+    HealthResponseSchema.parse({ ok: true, version: "0.2.0", uptimeMs: Date.now() - startTime }));
 
-  app.get("/api/teams", async () => db.listTeams());
-  app.post("/api/teams", async (req, reply) => {
-    const created = db.createTeam(CreateTeamRequestSchema.parse(req.body));
-    return reply.code(201).send(created);
-  });
-  app.get<ById>("/api/teams/:id", async ({ params: { id } }) => ({
-    team: team(id), members: db.listMembers(id), tasks: db.listTasks(id),
-  }));
-  app.delete<ById>("/api/teams/:id", async (req, reply) => {
-    const { id } = team(req.params.id);
-    for (const worker of db.listMembers(id)) {
-      ptySupervisor.forget(worker.id);
-      webhookEngine.revokeToken(worker.id);
-    }
-    db.deleteTeam(id);
-    return reply.code(204).send();
-  });
-  app.get<ByTeam>("/api/teams/:teamId/members", async req => db.listMembers(team(req.params.teamId).id));
-  app.post<ByTeam>("/api/teams/:teamId/members", async (req, reply) => {
-    const parent = team(req.params.teamId);
-    const input = CreateMemberRequestSchema.parse(req.body);
-    profile(input.profileId);
-    const worker = db.transaction(() => {
-      const created = db.createMember(parent.id, input);
-      if (!existsSync(join(parent.repoPath, ".git"))) return created;
-      const mount = worktreeManager.createWorktree(parent.repoPath, parent.baseBranch, parent.id, created.id);
-      return db.updateMember(created.id, mount);
+  // 1b. Adaptive Router Discovery & Calibration Endpoints
+  app.get("/api/router/profiles", async () => {
+    const profiles = discoverLocalProfiles({
+      resolveBinary,
+      hasCustomBinaryResolver: options.binaryResolver !== undefined,
     });
-    webhookEngine.issueToken(worker.id);
-    if (worker.role === "LEAD" && !parent.leadMemberId) setLead(parent.id, worker.id);
-    onStateChanged(worker, worker.lifecycleState);
-    return reply.code(201).send(worker);
-  });
-  app.post<ById>("/api/members/:id/start", async req => ptySupervisor.startMember(member(req.params.id).id));
-  app.post<ById>("/api/members/:id/wake", async req =>
-    ptySupervisor.wakeMember(member(req.params.id).id, WakeMemberRequestSchema.parse(req.body).message));
-  app.post<ById>("/api/members/:id/kill", async req => ptySupervisor.kill(member(req.params.id).id));
-  app.post<ById>("/api/members/:id/input", async (req, reply) => {
-    ptySupervisor.write(member(req.params.id).id, MemberInputRequestSchema.parse(req.body).data);
-    return reply.code(204).send();
+    return RouterProfilesResponseSchema.parse({
+      profiles,
+      stats: db.listCapabilityStats(),
+    });
   });
 
-  app.post<ById>("/api/members/:id/handoff", async req => {
-    const worker = member(req.params.id);
-    const { teamId } = worker;
-    if (worker.lifecycleState !== "ESCALATED") throw new RequestError("Member is not escalated", 409);
-    const { targetMemberId, targetProfileId, taskId } = MemberHandoffRequestSchema.parse(req.body ?? {});
-    const target = taskId ? task(taskId) : db.listTasks(teamId).find(t =>
-      t.assigneeMemberId === worker.id && ["ESCALATED", "IN_PROGRESS"].includes(t.status));
-    if (target && (target.teamId !== teamId || target.assigneeMemberId !== worker.id)) {
-      throw new RequestError("Task is not assigned to this member");
-    }
-    const requested = targetProfileId ? profile(targetProfileId) : undefined;
-    let lead = targetMemberId ? member(targetMemberId) : db.listMembers(teamId).find(m =>
-      m.id !== worker.id && m.role === "LEAD" && m.lifecycleState !== "TERMINATED" &&
-      (!requested || m.profileId === requested.id));
-    if (lead && (lead.teamId !== teamId || lead.id === worker.id)) throw new RequestError("Invalid handoff target");
-    if (!lead) {
-      const selected = requested ?? db.listProfiles().find(p => p.tier === "T1_LEAD") ?? profile(worker.profileId);
-      lead = db.createMember(teamId, { role: "LEAD", profileId: selected.id, name: selected.name });
-      webhookEngine.issueToken(lead.id);
-    }
-    const escalatedMember = ptySupervisor.kill(worker.id);
-    // A live terminal cannot change its working directory via a database patch.
-    if (ptySupervisor.isRunning(lead.id) && lead.worktreePath !== worker.worktreePath) {
-      lead = ptySupervisor.kill(lead.id);
-    }
-    const leadMember = db.updateMember(lead.id, {
-      role: "LEAD", worktreePath: worker.worktreePath, branchName: worker.branchName,
-      strikeCount: 0, toolErrorCount: 0, continuationCount: 0, lastErrorToolName: null, lastError: null,
-      lifecycleState: ptySupervisor.isRunning(lead.id) ? lead.lifecycleState : "SPAWNING",
+  app.post("/api/router/calibrate", async req => {
+    const input = CalibrateRouterRequestSchema.parse(req.body ?? {});
+    assertAllowedProfiles(input.profiles);
+    const result = await calibrateRouterProfiles({
+      db,
+      resolveBinary,
+      request: input,
+      hasCustomBinaryResolver: options.binaryResolver !== undefined,
     });
-    const finalizedEscalated = db.updateMember(escalatedMember.id, { worktreePath: null, branchName: null });
-    if (team(teamId).leadMemberId !== lead.id) setLead(teamId, lead.id);
-    onStateChanged(leadMember, lead.lifecycleState);
-    const assigned = target ? db.updateTask(target.id, { assigneeMemberId: lead.id, status: "IN_PROGRESS" }) : null;
-    if (assigned) taskUpdated(assigned);
-    return MemberHandoffResponseSchema.parse({ escalatedMember: finalizedEscalated, leadMember, task: assigned });
+    return CalibrateRouterResponseSchema.parse(result);
   });
 
-  function saveTask(save: () => Task, resolveReady: boolean) {
-    const { saved, ready } = db.transaction(() => {
-      const saved = save();
-      if (dagScheduler.detectCycle(db.listTasks(saved.teamId))) throw new RequestError("Task dependency cycle");
-      const ready = resolveReady ? dagScheduler.resolveReadyTasks(saved.teamId) : [];
-      return { saved: ready.find(t => t.id === saved.id) ?? saved, ready };
-    });
-    taskUpdated(saved);
-    for (const next of ready) if (next.id !== saved.id) taskUpdated(next);
-    return saved;
-  }
-  app.get<ByTeam>("/api/teams/:teamId/tasks", async req => db.listTasks(team(req.params.teamId).id));
-  app.post<ByTeam>("/api/teams/:teamId/tasks", async (req, reply) => {
-    const { id } = team(req.params.teamId);
-    const input = CreateTaskRequestSchema.parse(req.body);
-    checkMember(id, input.assigneeMemberId);
-    const created = saveTask(() => db.createTask(id, input), true);
-    return reply.code(201).send(created);
+  // 2. GET /api/runs
+  app.get("/api/runs", async () =>
+    RunListResponseSchema.parse({ runs: db.listRuns() }));
+
+  // 3. POST /api/runs (Initialize AND-OR Frontier Run)
+  app.post("/api/runs", async (req, reply) => {
+    const input = CreateRunRequestSchema.parse(req.body);
+    if (!input.requirement.trim()) {
+      throw new RequestError("Requirement cannot be blank", 400);
+    }
+    assertAllowedProfiles(input.profiles);
+    const created = await scheduler.createRun(input);
+    return reply.code(201).send(CreateRunResponseSchema.parse(created));
   });
-  app.patch<ById>("/api/tasks/:id", async req => {
-    const current = task(req.params.id);
-    const patch = UpdateTaskRequestSchema.parse(req.body);
-    const effectiveAssigneeId = patch.assigneeMemberId !== undefined ? patch.assigneeMemberId : current.assigneeMemberId;
-    const allowedPaths = patch.allowedPaths ?? current.allowedPaths;
-    const verifyCommand = patch.verifyCommand !== undefined ? patch.verifyCommand : current.verifyCommand;
-    checkMember(current.teamId, effectiveAssigneeId);
-    if (effectiveAssigneeId != null && (allowedPaths.length > 0 || Boolean(verifyCommand?.trim()))) {
-      const assignee = member(effectiveAssigneeId);
-      if (assignee.role === "SCOUT" || profile(assignee.profileId).tier === "T3_SCOUT") {
-        throw new RequestError("Scouts cannot be assigned write tasks");
+
+  // 4. GET /api/runs/:id
+  app.get<ById & { Querystring: { eventLimit?: string } }>("/api/runs/:id", async req => {
+    const run = runById(req.params.id);
+    const rawLimit = req.query?.eventLimit ? Number(req.query.eventLimit) : 500;
+    const eventLimit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 5000) : 500;
+    return RunDetailResponseSchema.parse({
+      run,
+      nodes: db.listNodes(run.id),
+      proposals: db.listProposals(run.id),
+      ledger: db.listFalsifications(run.id),
+      members: db.listMembers(run.id),
+      events: db.listEvents(run.id, undefined, eventLimit),
+      insights: webhookEngine.computeRunInsights(run.id),
+    });
+  });
+
+  // 5. AND-OR Frontier Node Transition Routes
+  app.post<ByRunAndNode>("/api/runs/:id/nodes/:nodeId/proposals", async req => {
+    const input = SubmitProposalRequestSchema.parse(req.body);
+    const res = await scheduler.submitProposal(req.params.id, req.params.nodeId, input);
+    return SubmitProposalResponseSchema.parse(res);
+  });
+
+  app.post<ByRunAndNode>("/api/runs/:id/nodes/:nodeId/adjudicate", async req => {
+    const input = AdjudicateNodeRequestSchema.parse(req.body);
+    const res = await scheduler.adjudicateNode(req.params.id, req.params.nodeId, input);
+    return AdjudicateNodeResponseSchema.parse(res);
+  });
+
+  app.post<ByRunAndNode>("/api/runs/:id/nodes/:nodeId/fission", async req => {
+    const input = FissionNodeRequestSchema.parse(req.body);
+    const res = await scheduler.fissionNode(req.params.id, req.params.nodeId, input);
+    return FissionNodeResponseSchema.parse(res);
+  });
+
+  app.post<ByRunAndNode>("/api/runs/:id/nodes/:nodeId/escalate", async req => {
+    const input = EscalateNodeRequestSchema.parse(req.body);
+    const res = await scheduler.escalateNode(req.params.id, req.params.nodeId, input);
+    return EscalateNodeResponseSchema.parse(res);
+  });
+
+  app.post<ByRunAndNode>("/api/runs/:id/nodes/:nodeId/deliver", async req => {
+    const input = DeliverNodeRequestSchema.parse(req.body);
+    const res = await scheduler.deliverNode(req.params.id, req.params.nodeId, input);
+    return DeliverNodeResponseSchema.parse(res);
+  });
+
+  // 6. Falsification Ledger Routes
+  app.get<ById>("/api/runs/:id/ledger", async req => {
+    const run = runById(req.params.id);
+    return { entries: db.listFalsifications(run.id) };
+  });
+
+  app.post<ById>("/api/runs/:id/ledger", async (req, reply) => {
+    const run = runById(req.params.id);
+    const input = CreateFalsificationRequestSchema.parse(req.body);
+    const entry = db.createFalsification(run.id, {
+      nodeId: input.nodeId ?? null,
+      memberId: input.memberId ?? null,
+      source: input.source ?? "AGENT_REPORT",
+      hypothesis: input.hypothesis,
+      evidence: input.evidence,
+      constraintRule: input.constraintRule,
+    });
+    emitEvent({ type: "ledger.created", runId: run.id, entry });
+    emitEvent({ type: "run.updated", run: db.getRun(run.id)!, insights: webhookEngine.computeRunInsights(run.id) });
+    return reply.code(201).send(FalsificationEntrySchema.parse(entry));
+  });
+
+  // 7. Run-level Verified Diff & Workspace Merge Apply
+  app.get<ById>("/api/runs/:id/diff", async req => {
+    const run = runById(req.params.id);
+    const root = run.rootNodeId ? db.getNode(run.rootNodeId) : null;
+    const branch = run.integrationBranch ?? root?.branchName;
+    if (!run.repoPath || !branch) {
+      throw new RequestError("Run has no verified integration branch yet", 400);
+    }
+    const diffBase = root?.baseBranch ?? run.baseBranch;
+    const diff = worktreeManager.getBranchDiff(run.repoPath, branch, diffBase, run.id);
+    return RunDiffResponseSchema.parse({ diff });
+  });
+
+  app.post<ById>("/api/runs/:id/apply", async req => {
+    const res = scheduler.applyVerifiedResult(req.params.id);
+    return ApplyRunResultResponseSchema.parse(res);
+  });
+
+  // 8. POST /api/runs/:id/cancel
+  app.post<ById>("/api/runs/:id/cancel", async req => {
+    const run = runById(req.params.id);
+    const nowIso = new Date().toISOString();
+    scheduler.cancelTimersForRun(run.id);
+    // Mark run CANCELLED first so pulse exit callbacks do not schedule downstream ticks or judges!
+    db.updateRun(run.id, {
+      status: "CANCELLED",
+      completedAt: run.completedAt ?? nowIso,
+    });
+    for (const member of db.listMembers(run.id)) {
+      if (ptySupervisor.isRunning(member.id)) {
+        ptySupervisor.kill(member.id, true);
+      } else if (ACTIVE_MEMBER_STATUSES.has(member.status)) {
+        const updated = db.updateMember(member.id, {
+          status: "TERMINATED",
+          pid: null,
+          currentTool: null,
+          completedAt: member.completedAt ?? nowIso,
+        });
+        emitEvent({ type: "member.updated", runId: run.id, member: updated });
       }
     }
-    return saveTask(() => db.updateTask(current.id, patch), patch.status === "DONE");
+    const statsRun = db.recomputeRunStats(run.id);
+    const cancelledRun: TeamRun = db.updateRun(statsRun.id, {
+      status: "CANCELLED",
+      completedAt: statsRun.completedAt ?? nowIso,
+    });
+    const insights = webhookEngine.computeRunInsights(cancelledRun.id);
+    emitEvent({ type: "run.updated", run: cancelledRun, insights });
+    return cancelledRun;
   });
-  app.post<ById>("/api/tasks/:id/assign", async req => {
-    const current = task(req.params.id);
-    const { memberId } = AssignTaskRequestSchema.parse(req.body);
-    checkMember(current.teamId, memberId);
-    if (!["PENDING", "READY"].includes(current.status)) throw new RequestError("Task is not assignable", 409);
-    let assigned: Task;
-    try {
-      assigned = dagScheduler.assignTask(current.id, memberId);
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Scouts cannot")) throw new RequestError(error.message);
-      throw error;
+
+  // 9. DELETE /api/runs/:id
+  app.delete<ById>("/api/runs/:id", async (req, reply) => {
+    const run = runById(req.params.id);
+    scheduler.cancelTimersForRun(run.id);
+    const cleanedPaths = new Set<string>();
+    for (const member of db.listMembers(run.id)) {
+      ptySupervisor.forget(member.id);
+      webhookEngine.revokeToken(member.id);
+      if (run.repoPath && member.worktreePath && member.worktreePath !== run.repoPath && !cleanedPaths.has(member.worktreePath)) {
+        cleanedPaths.add(member.worktreePath);
+        try {
+          worktreeManager.removeWorktree(run.repoPath, member.worktreePath, member.branchName ?? undefined);
+        } catch {
+          // Best-effort worktree cleanup on run deletion.
+        }
+      }
     }
-    taskUpdated(assigned);
-    return assigned;
-  });
-
-  app.get<ByTeam>("/api/teams/:teamId/mailbox", async req => mailboxService.listMessages(team(req.params.teamId).id));
-  app.post<ByTeam>("/api/teams/:teamId/mailbox", async (req, reply) => {
-    const { id } = team(req.params.teamId);
-    const input = SendMailboxMessageRequestSchema.parse(req.body);
-    checkMember(id, input.fromMemberId);
-    checkMember(id, input.toMemberId);
-    if (input.taskId != null && task(input.taskId).teamId !== id) throw new RequestError("Task belongs to another team");
-    const message = mailboxService.sendMessage(id, input);
-    emitEvent({ type: "mailbox.message", teamId: id, message });
-    return reply.code(201).send(message);
-  });
-
-  function mounted(id: string) {
-    const worker = member(id);
-    if (!worker.worktreePath) throw new RequestError("Member has no worktree");
-    return { worker, parent: team(worker.teamId), path: worker.worktreePath };
-  }
-  function cleanup(parent: Team, worker: TeamMember, path: string) {
-    if (resolve(path) === resolve(parent.repoPath)) throw new RequestError("Cannot remove the base repository");
-    worktreeManager.removeWorktree(parent.repoPath, path, worker.branchName ?? undefined);
-    db.updateMember(worker.id, { worktreePath: null, branchName: null });
-  }
-  app.get<ById>("/api/members/:id/diff", async req => {
-    const { worker, parent, path } = mounted(req.params.id);
-    return worktreeManager.getDiff(parent.repoPath, path, parent.baseBranch, worker.id);
-  });
-  app.post<ById>("/api/members/:id/merge", async req => {
-    const { worker, parent, path } = mounted(req.params.id);
-    if (!worker.branchName) throw new RequestError("Member has no branch");
-    const input = MergeWorktreeRequestSchema.parse(req.body ?? {});
-    const result = worktreeManager.mergeWorktree(
-      parent.repoPath, path, worker.branchName, parent.baseBranch, input.commitMessage,
-    );
-    if (input.cleanup && result.merged) cleanup(parent, worker, path);
-    return result;
-  });
-  app.delete<ById>("/api/members/:id/worktree", async (req, reply) => {
-    const { worker, parent, path } = mounted(req.params.id);
-    cleanup(parent, worker, path);
+    for (const node of db.listNodes(run.id)) {
+      if (run.repoPath && node.worktreePath && node.worktreePath !== run.repoPath && !cleanedPaths.has(node.worktreePath)) {
+        cleanedPaths.add(node.worktreePath);
+        try {
+          worktreeManager.removeWorktree(run.repoPath, node.worktreePath, node.branchName ?? undefined);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    }
+    db.deleteRun(run.id);
     return reply.code(204).send();
   });
+
+  // 10. Member PTY & Diff Routes
+  app.get<ById>("/api/members/:id/output", async req => {
+    const { id } = memberById(req.params.id);
+    const output = ptySupervisor.getBuffer(id).getSnapshot();
+    return MemberOutputResponseSchema.parse({
+      memberId: id,
+      output,
+      byteLength: Buffer.byteLength(output, "utf8"),
+    });
+  });
+
+  app.post<ById>("/api/members/:id/input", async (req, reply) => {
+    const { id } = memberById(req.params.id);
+    ptySupervisor.write(id, MemberInputRequestSchema.parse(req.body).data);
+    return reply.code(204).send();
+  });
+
+  app.post<ById>("/api/members/:id/kill", async req => {
+    const { id } = memberById(req.params.id);
+    return ptySupervisor.kill(id);
+  });
+
+  app.get<ById>("/api/members/:id/diff", async req => {
+    const member = memberById(req.params.id);
+    if (!member.worktreePath) throw new RequestError("Member has no worktree");
+    const run = runById(member.runId);
+    return worktreeManager.getDiff(run.repoPath ?? member.worktreePath, member.worktreePath, run.baseBranch, member.id);
+  });
+
+  // 11. Webhook Ingestion & Lifecycle Hooks
+  app.post("/api/webhooks/ingest", async req => {
+    webhookEngine.verifyIngestAuth(req.headers.authorization, req.ip);
+    return webhookEngine.ingest(req.body);
+  });
+
   app.post<{ Params: { memberId: string } }>("/api/webhooks/lifecycle/:memberId", async req =>
-    webhookEngine.handleWebhook(req.params.memberId, req.headers.authorization, req.body));
-  app.get<ByTeam>("/api/teams/:teamId/events", async req => db.listLifecycleEvents(team(req.params.teamId).id));
+    webhookEngine.handleLifecycleWebhook(req.params.memberId, req.headers.authorization, req.body));
 
   app.addHook("preClose", async () => wsHub.close());
   app.addHook("onClose", async () => {
     try {
+      scheduler.dispose();
       ptySupervisor.killAll();
     } finally {
       db.close();
     }
   });
+
   async function start(requestedPort = port) {
     const address = await app.listen({ port: requestedPort, host: "127.0.0.1" });
     port = Number(new URL(address).port);
     return port;
   }
+
+  async function stop() {
+    await app.close();
+  }
+
   return {
-    app, db, adapters, pathGuard, dagScheduler, mailboxService, worktreeManager,
-    ptySupervisor, webhookEngine, probeRunner, wsHub, start, stop: () => app.close(),
+    app,
+    db,
+    adapters,
+    worktreeManager,
+    ptySupervisor,
+    webhookEngine,
+    scheduler,
+    wsHub,
+    start,
+    stop,
   };
 }
 

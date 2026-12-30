@@ -53,7 +53,9 @@ export class SwarmWsClient {
       socket.onopen = () => {
         if (socket !== this.socket) return;
         this.attempts = 0;
-        for (const teamId of this.subscriptions) this.send({ type: "subscribe", teamId });
+        for (const runId of this.subscriptions) {
+          this.send(runId === undefined ? { type: "subscribe" } : { type: "subscribe", runId });
+        }
         this.options.onStatus?.("Connected");
         for (const listener of this.openListeners) listener();
       };
@@ -79,15 +81,17 @@ export class SwarmWsClient {
     return true;
   }
 
-  subscribe(teamId?: string) {
-    if (!this.subscriptions.has(teamId)) {
-      this.subscriptions.add(teamId);
-      this.send({ type: "subscribe", teamId });
+  subscribe(runId?: string) {
+    if (!this.subscriptions.has(runId)) {
+      this.subscriptions.add(runId);
+      this.send(runId === undefined ? { type: "subscribe" } : { type: "subscribe", runId });
     }
   }
 
-  unsubscribe(teamId?: string) {
-    if (this.subscriptions.delete(teamId)) this.send({ type: "unsubscribe", teamId });
+  unsubscribe(runId?: string) {
+    if (this.subscriptions.delete(runId)) {
+      this.send(runId === undefined ? { type: "unsubscribe" } : { type: "unsubscribe", runId });
+    }
   }
 
   disconnect() {

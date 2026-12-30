@@ -1,10 +1,13 @@
 import { PassThrough, Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
+  extractCurrentWork,
+  extractTokenUsage,
   formatCliOutput,
   inferCliType,
   readStdinWithLimit,
   resolveHookTimeoutMs,
+  resolveWebhookTarget,
   resolveWebhookUrl,
   runHookCli,
 } from "../src/index.js";
@@ -207,4 +210,124 @@ it("fails closed with a decision only for tool and stop events", async () => {
     expect(result.code).toBe(1);
     expect(JSON.parse(result.out)).toEqual(decision ? { decision, reason: "Webhook failed" } : {});
   }
+});
+
+describe("extractTokenUsage and extractCurrentWork", () => {
+  it("extracts token usage from usage, token_usage, and metrics.tokens", () => {
+    expect(extractTokenUsage({ usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, cacheWriteTokens: 1, totalTokens: 18, mode: "cumulative" } })).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadTokens: 2,
+      cacheWriteTokens: 1,
+      totalTokens: 18,
+      mode: "cumulative",
+    });
+    expect(extractTokenUsage({ token_usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 20, total_tokens: 160 } })).toEqual({
+      inputTokens: 100,
+      outputTokens: 40,
+      cacheReadTokens: 20,
+      totalTokens: 160,
+    });
+    expect(extractTokenUsage({ metrics: { tokens: { input: 7, output: 3, total: 10, mode: "delta" } } })).toEqual({
+      inputTokens: 7,
+      outputTokens: 3,
+      totalTokens: 10,
+      mode: "delta",
+    });
+    expect(extractTokenUsage({ usage: { inputTokens: -1, outputTokens: "bad" } })).toBeUndefined();
+    expect(extractTokenUsage({})).toBeUndefined();
+  });
+
+  it("extracts concise currentWork from prompt, tool call, or assistant message", () => {
+    expect(extractCurrentWork({ currentWork: "  Inspecting   routes  " })).toBe("Inspecting routes");
+    expect(extractCurrentWork({ prompt: "Refactor daemon webhook engine" })).toBe("Refactor daemon webhook engine");
+    expect(extractCurrentWork({ hook_event_name: "PreToolUse", tool_name: "edit_file", tool_input: { file_path: "src/hook.ts" } })).toBe("Running edit_file: src/hook.ts");
+    expect(extractCurrentWork({ hookEventName: "PostToolUse", toolName: "bash", toolInput: { command: "pnpm test" } })).toBe("Running bash: pnpm test");
+    expect(extractCurrentWork({ lastAssistantMessage: "x".repeat(200) })).toBe(`${"x".repeat(157)}...`);
+    expect(extractCurrentWork({})).toBeUndefined();
+  });
+});
+
+describe("correlation and ingest fallback routing", () => {
+  it("falls back to /api/webhooks/ingest when SWARM_DAEMON_URL + SWARM_RUN_ID is set without SWARM_MEMBER_ID", () => {
+    expect(resolveWebhookTarget({
+      SWARM_DAEMON_URL: "http://127.0.0.1:4318///",
+      SWARM_RUN_ID: "run-42",
+    })).toEqual({
+      url: "http://127.0.0.1:4318/api/webhooks/ingest",
+      mode: "ingest",
+    });
+    expect(resolveWebhookUrl({
+      SWARM_DAEMON_URL: "http://127.0.0.1:4318",
+      SWARM_RUN_ID: "run-42",
+    })).toBe("http://127.0.0.1:4318/api/webhooks/ingest");
+  });
+
+  it("forwards runId in lifecycle mode when SWARM_RUN_ID is set", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ action: "allow" }));
+    const payload = { hook_event_name: "TurnStart", prompt: "Build feature" };
+    const result = await run(
+      JSON.stringify(payload),
+      {
+        SWARM_DAEMON_URL: "http://127.0.0.1:4318",
+        SWARM_MEMBER_ID: "mem-1",
+        SWARM_RUN_ID: "run-9",
+        SWARM_TOKEN: "tok-1",
+      },
+      fetchImpl,
+    );
+    expect(result).toEqual({ code: 0, out: "{}\n", err: "" });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "http://127.0.0.1:4318/api/webhooks/lifecycle/mem-1",
+      expect.objectContaining({
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-1" },
+        body: JSON.stringify({ cliType: "codex", rawPayload: payload, runId: "run-9" }),
+      }),
+    );
+  });
+
+  it("posts structured ingest payload and unwraps WebhookIngestResponse decision", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        ok: true,
+        decision: { action: "block", reason: "Protected path" },
+      }),
+    );
+    const rawPayload = {
+      hook_event_name: "PreToolUse",
+      tool_name: "write_file",
+      tool_input: { file_path: ".codex/hooks.json" },
+      token_usage: { input_tokens: 50, output_tokens: 15, total_tokens: 65 },
+    };
+    const result = await run(
+      JSON.stringify(rawPayload),
+      {
+        SWARM_DAEMON_URL: "http://127.0.0.1:4318",
+        SWARM_RUN_ID: "run-99",
+        SWARM_EXTERNAL_MEMBER_ID: "worker-2",
+      },
+      fetchImpl,
+    );
+    expect(result).toEqual({
+      code: 0,
+      out: '{"decision":"block","reason":"Protected path"}\n',
+      err: "",
+    });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "http://127.0.0.1:4318/api/webhooks/ingest",
+      expect.objectContaining({
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          runId: "run-99",
+          externalMemberId: "worker-2",
+          cliType: "codex",
+          rawPayload,
+          usage: { inputTokens: 50, outputTokens: 15, totalTokens: 65 },
+          member: { currentWork: "Running write_file: .codex/hooks.json" },
+        }),
+      }),
+    );
+  });
 });

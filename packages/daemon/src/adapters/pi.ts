@@ -1,8 +1,9 @@
 import { resolve } from "node:path";
-import { NormalizedHookEventSchema, type AgentProfile, type TeamMember } from "@swarm-it/protocol";
+import { NormalizedHookEventSchema, type RunMember } from "@swarm-it/protocol";
 import {
-  assistantText, errorText, shimFile, worktree,
-  type AdapterOptions, type CliAdapter, type RawPayload,
+  assistantText, errorText, extractCurrentWork, extractProgress, extractTokenUsage, formatToolWork,
+  sessionId, shimFile, worktree,
+  type AdapterOptions, type CliAdapter, type CliLaunchConfig, type RawPayload,
 } from "./types.js";
 
 export class PiAdapter implements CliAdapter {
@@ -12,18 +13,35 @@ export class PiAdapter implements CliAdapter {
     return resolve(options?.piHookTemplatePath ?? shimFile("templates/swarm-pi-hook.ts"));
   }
 
-  buildSpawnSpec(profile: AgentProfile, member: TeamMember, env: NodeJS.ProcessEnv, options?: AdapterOptions) {
+  buildSpawnSpec(config: CliLaunchConfig, member: RunMember, env: NodeJS.ProcessEnv, options?: AdapterOptions) {
     const cwd = worktree(member);
     return {
-      command: profile.binaryPath, cwd, args: ["-e", this.injectHooks(cwd, options), ...profile.args],
-      env: { ...profile.env, ...env, SWARM_CLI_TYPE: this.cliType },
+      command: config.binaryPath ?? this.cliType,
+      cwd,
+      args: ["-e", this.injectHooks(cwd, options), ...(config.args ?? [])],
+      env: { ...(config.env ?? {}), ...env, SWARM_CLI_TYPE: this.cliType },
     };
   }
 
   normalizeEvent(raw: RawPayload) {
     const rawEventName = raw.hook_event_name ?? raw.type ?? raw.hookEventName;
-    const common = { cliType: this.cliType, nativeSessionId: raw.sessionId ?? raw.session_id ?? undefined, rawEventName };
-    const event = (fields: RawPayload) => NormalizedHookEventSchema.parse({ ...common, ...fields });
+    const tokenUsage = extractTokenUsage(raw);
+    const progress = extractProgress(raw);
+    const common = {
+      cliType: this.cliType,
+      nativeSessionId: raw.sessionId ?? raw.session_id ?? undefined,
+      rawEventName,
+      ...(tokenUsage !== undefined && { tokenUsage }),
+      ...(progress !== undefined && { progress }),
+    };
+    const event = (fields: RawPayload, fallbackWork?: string) => {
+      const currentWork = extractCurrentWork(raw, fallbackWork);
+      return NormalizedHookEventSchema.parse({
+        ...common,
+        ...(currentWork !== undefined && { currentWork }),
+        ...fields,
+      });
+    };
     const tool = {
       toolName: raw.toolName, toolInput: raw.input ?? {}, toolUseId: raw.toolCallId ?? undefined,
       cwd: raw.cwd ?? undefined, workspaceCwd: raw.workspaceCwd ?? undefined,
@@ -32,8 +50,12 @@ export class PiAdapter implements CliAdapter {
       case "session_start":
         return event({ kind: "session_start", transcriptPath: raw.transcriptPath ?? undefined, cwd: raw.cwd ?? undefined });
       case "agent_start":
-        return event({ kind: "turn_start", prompt: raw.prompt ?? undefined, turnId: raw.turnId ?? undefined });
-      case "tool_call": return event({ kind: "pre_tool_use", ...tool });
+        return event(
+          { kind: "turn_start", prompt: raw.prompt ?? undefined, turnId: raw.turnId ?? undefined },
+          typeof raw.prompt === "string" ? raw.prompt : undefined,
+        );
+      case "tool_call":
+        return event({ kind: "pre_tool_use", ...tool }, formatToolWork(tool.toolName, tool.toolInput));
       case "tool_result":
         return event({
           kind: "post_tool_use", ...tool, toolResponse: raw.content ?? raw.result ?? undefined,
@@ -41,18 +63,31 @@ export class PiAdapter implements CliAdapter {
         });
       case "agent_end": {
         const messages = Array.isArray(raw.messages) ? raw.messages : [];
-        return event({
-          kind: "stop", lastAssistantMessage: raw.lastAssistantMessage ??
-            [...messages].reverse().map(assistantText).find(Boolean), error: errorText(raw.error),
-        });
+        const fallbackMsg = [...messages].reverse().map(assistantText).find(Boolean);
+        return event(
+          {
+            kind: "stop", lastAssistantMessage: raw.lastAssistantMessage ?? fallbackMsg,
+            error: errorText(raw.error),
+          },
+          typeof raw.lastAssistantMessage === "string" ? raw.lastAssistantMessage : fallbackMsg,
+        );
       }
       default: return null;
     }
   }
 
-  buildWakeupCommand(member: TeamMember, message: string, options?: AdapterOptions) {
+  buildWakeupCommand(member: RunMember, message: string, options?: AdapterOptions, config?: CliLaunchConfig) {
+    const hookPath = this.injectHooks(member.worktreePath ?? "", options);
+    const configArgs = config?.args ?? [];
+    if (configArgs.some(a => a === "-p" || a === "--print")) {
+      return {
+        command: config?.binaryPath ?? "pi",
+        args: ["-e", hookPath, "-p", "--session-id", sessionId(member), message],
+      };
+    }
     return {
-      command: "pi", args: ["--mode", "rpc", "-e", this.injectHooks(member.worktreePath ?? "", options)],
+      command: config?.binaryPath ?? "pi",
+      args: ["--mode", "rpc", "-e", hookPath],
       stdinPayload: JSON.stringify({ type: "prompt", message }) + "\n",
     };
   }
