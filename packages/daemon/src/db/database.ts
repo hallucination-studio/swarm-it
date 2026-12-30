@@ -1345,13 +1345,30 @@ export class SwarmDatabase {
         }
       }
 
+      // A clean shutdown disposes the scheduler before reaping PTYs. Those
+      // members already have null PIDs, so the dead-process scan misses them.
+      const interrupted = this.stmt(`
+        SELECT id FROM team_runs r
+        WHERE status = 'RUNNING' AND external_run_id IS NULL AND root_node_id IS NOT NULL
+          AND EXISTS (SELECT 1 FROM run_members WHERE run_id = r.id AND pulse_kind IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM run_members WHERE run_id = r.id
+            AND (pid IS NOT NULL OR status IN ('SPAWNING','ACTIVE','TOOL_ACTIVE','WAITING')))
+      `).all();
+      for (const row of interrupted) affectedRunIds.add(String(row.id));
+
       for (const runId of affectedRunIds) {
         const statsRun = this.recomputeRunStats(runId);
         if (statsRun.status === "RUNNING" && statsRun.activeMemberCount === 0) {
+          const summary = "Run interrupted before completion. No active local pulses remained at daemon startup. Review the worktree diffs before starting a new run.";
           const failed = this.updateRun(runId, {
             status: "FAILED",
             completedAt: statsRun.completedAt ?? timestamp,
-            summary: statsRun.summary ?? "All active local pulse processes terminated unexpectedly",
+            summary: statsRun.summary ? `${summary}\n${statsRun.summary}` : summary,
+          });
+          this.recordEvent({
+            runId, nodeId: statsRun.rootNodeId, memberId: null, kind: "run_fail",
+            summary, currentWork: null, toolName: null, decisionAction: "deny",
+            tokenDelta: null, durationMs: null,
           });
           failedRuns.push(failed);
         }

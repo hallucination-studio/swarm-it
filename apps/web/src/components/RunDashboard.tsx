@@ -92,7 +92,8 @@ export function RunDashboard({
   if (!run) return null;
 
   const shortId = run.id.slice(0, 8);
-  const hasBranch = Boolean(run.integrationBranch);
+  const incomplete = run.status === "COMPLETED" && run.completedNodes < run.totalNodes;
+  const hasBranch = Boolean(run.integrationBranch) && !incomplete && run.status !== "FAILED" && run.status !== "CANCELLED";
   const progress = Math.max(0, Math.min(100, Math.round(run.progressPct)));
   const endMs = run.completedAt ? Date.parse(run.completedAt) : nowMs;
   const elapsedMs = Math.max(0, endMs - Date.parse(run.createdAt));
@@ -128,7 +129,7 @@ export function RunDashboard({
     api &&
     run.status === "COMPLETED" &&
     run.repoPath &&
-    run.integrationBranch,
+    hasBranch,
   );
 
   return (
@@ -144,6 +145,12 @@ export function RunDashboard({
         <div role="status" className="rounded-xl border border-[#8B5CF6]/45 bg-[#F5F3FF] px-4 py-3 text-xs text-[#5B21B6]">
           <strong>Human Checkpoint Active:</strong> Review the competing OR proposals below and click{" "}
           <strong>Select Winner &amp; Freeze Contract</strong> to launch parallel AND slice construction.
+        </div>
+      )}
+
+      {incomplete && (
+        <div role="alert" className="warning">
+          Only {run.completedNodes}/{run.totalNodes} nodes completed. Review the graph and worktree diffs before applying.
         </div>
       )}
 
@@ -173,7 +180,7 @@ export function RunDashboard({
             )}
             <div className="flex flex-wrap gap-3 font-mono text-[11px] text-[#7C786F]">
               {run.repoPath && <span>{run.repoPath} ({run.baseBranch})</span>}
-              {run.integrationBranch && <span>Verified branch: {run.integrationBranch}</span>}
+              {run.integrationBranch && <span>Branch: {run.integrationBranch}</span>}
               {run.verifyCommand && <span>Oracle: {run.verifyCommand}</span>}
             </div>
           </div>
@@ -251,7 +258,7 @@ export function RunDashboard({
 
         {run.summary && (
           <div className="rounded-xl border border-[#E2DDD0] bg-[#FFFFFF] p-3.5 text-xs leading-relaxed text-[#2C2B28]">
-            <div className="caption mb-1 text-[#2D6A4F]">Verified Frontier Synthesis</div>
+            <div className="caption mb-1 text-[#2D6A4F]">Run summary</div>
             <FormattedText text={run.summary} />
           </div>
         )}

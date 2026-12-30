@@ -431,6 +431,7 @@ it("displays AND-OR frontier tree, competing OR proposals, 1-click human adjudic
   expect(screen.getByText(/Human Checkpoint Active/)).toBeTruthy();
   expect(screen.getByText("Explore Auth Architecture")).toBeTruthy();
   expect(screen.getByText("Stateless Ed25519 Token Verifier")).toBeTruthy();
+  expect(screen.getByText("No Oracle result")).toBeTruthy();
   expect(screen.getByText("Decoupling 9.6/10")).toBeTruthy();
   expect(screen.getByText(/Do not introduce a global session lock/)).toBeTruthy();
   expect(screen.getByText("1 active / 3 pulses")).toBeTruthy();
@@ -511,6 +512,21 @@ it("manages PTY terminals and worktree diffs cleanly", async () => {
   click("Cancel Run");
   await screen.findByText("CANCELLED");
   body("/runs/run-1/cancel");
+});
+
+it("shows proposal evidence and withholds apply for a partial historical completion", async () => {
+  const detail = routes["GET /api/runs/run-1"] as RunDetailResponse;
+  detail.run = makeRun({ status: "COMPLETED", totalNodes: 9, completedNodes: 6, integrationBranch: "partial" });
+  routes["GET /api/runs"] = { runs: [detail.run] };
+  detail.proposals = [makeProposal({ oracleResult: {
+    passed: false, exitCode: 7, output: "Check failed", durationMs: 10, verifiedAt: timestamp, violatedPaths: [],
+  } })];
+  await mount();
+  expect(screen.getByText(/Only 6\/9 nodes completed/)).toBeTruthy();
+  expect(screen.getByText("Oracle FAIL (exit 7)")).toBeTruthy();
+  expect(screen.getByText("Check failed")).toBeTruthy();
+  expect(screen.queryByText(/swarm-it apply/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Apply Verified Branch" })).toBeNull();
 });
 
 it("copies the visible short-ID commands including apply for a run with an integration branch", async () => {
