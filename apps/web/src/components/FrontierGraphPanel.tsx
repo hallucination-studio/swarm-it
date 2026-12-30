@@ -233,6 +233,11 @@ export function FrontierGraphPanel({
                           </div>
                           <div className="flex flex-wrap gap-1.5 font-mono text-[10.5px] text-[#6E6A61]">
                             <span className="tag">{prop.cliType}</span>
+                            <span className={prop.oracleResult && !prop.oracleResult.passed ? "tag text-[#9E2E1F]" : "tag"}>
+                              {prop.oracleResult
+                                ? `Oracle ${prop.oracleResult.passed ? "PASS" : "FAIL"} (exit ${prop.oracleResult.exitCode})`
+                                : "No Oracle result"}
+                            </span>
                             {prop.lens && <span className="tag">{prop.lens}</span>}
                             {prop.couplingScore != null && (
                               <span className="rounded border border-[#2D6A4F]/30 bg-[#EDF6F1] px-1.5 py-0.5 text-[#1F513A]">
@@ -244,6 +249,12 @@ export function FrontierGraphPanel({
                             )}
                           </div>
                           <p className="text-xs leading-relaxed text-[#3D3C38]">{prop.summary}</p>
+                          {prop.oracleResult?.output && (
+                            <details className="text-xs" onClick={event => event.stopPropagation()}>
+                              <summary className="cursor-pointer">Verification output</summary>
+                              <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all">{prop.oracleResult.output}</pre>
+                            </details>
+                          )}
                           {prop.changedFiles.length > 0 && (
                             <p className="font-mono text-[10.5px] text-[#6E6A61]">
                               Spike files ({prop.diffSummary ?? prop.changedFiles.length}): {prop.changedFiles.join(", ")}

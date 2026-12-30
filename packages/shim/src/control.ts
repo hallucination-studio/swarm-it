@@ -533,9 +533,11 @@ export async function runStatusCli(options: ControlCliOptions = {}): Promise<num
     stdout.write(
       `  Status: ${run.status} (${Math.round(run.progressPct)}%) | Mode: ${run.mode} | Duration: ${formatDurationSec(run)} | Tokens: ${run.tokenUsage.totalTokens}\n`,
     );
+    const incomplete = run.status === "COMPLETED" && run.completedNodes < run.totalNodes;
+    if (incomplete) stdout.write(`  Warning: only ${run.completedNodes}/${run.totalNodes} nodes completed. Review the graph before applying.\n`);
     if (run.repoPath) {
       stdout.write(
-        `  Repo:   ${run.repoPath} (base=${run.baseBranch}${run.integrationBranch ? `, verified=${run.integrationBranch}` : ""})\n`,
+        `  Repo:   ${run.repoPath} (base=${run.baseBranch}${run.integrationBranch ? `, branch=${run.integrationBranch}` : ""})\n`,
       );
     }
     if (run.verifyCommand) stdout.write(`  Oracle: ${run.verifyCommand}\n`);
@@ -548,8 +550,11 @@ export async function runStatusCli(options: ControlCliOptions = {}): Promise<num
     if (proposals.length > 0) {
       stdout.write(`OR Proposals (${proposals.length}):\n`);
       for (const p of proposals) {
+        const author = members.find(m => m.id === p.memberId);
+        const result = p.oracleResult;
+        const verdict = result ? `${result.passed ? "PASS" : "FAIL"} (exit ${result.exitCode})` : "no result";
         stdout.write(
-          `  - [${p.status}] ${p.title} (${p.cliType}${p.lens ? ` · ${p.lens}` : ""}) id=${p.id.slice(0, 8)}\n`,
+          `  - [${p.status}] ${p.title} (${p.cliType}${p.lens ? ` · ${p.lens}` : ""}) id=${p.id.slice(0, 8)} | Oracle: ${verdict}${author ? ` | ${author.name} ${author.status}` : ""}\n`,
         );
       }
     }

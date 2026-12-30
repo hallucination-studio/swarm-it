@@ -390,10 +390,12 @@ export class PtySupervisor {
     this.flushPtyBatch(id);
     const pty = this.handles.get(id);
     const member = this.member(id);
+    const terminal = ["COMPLETED", "FAILED", "CIRCUIT_BROKEN", "TERMINATED"].includes(member.status);
+    if (!pty && terminal) return member;
     const next = this.updateMemberAndRun(member, {
       pid: null,
       currentTool: null,
-      status: "TERMINATED",
+      status: terminal ? member.status : "TERMINATED",
       completedAt: member.completedAt ?? new Date().toISOString(),
     });
     this.handles.delete(id);

@@ -125,6 +125,7 @@ export class FrontierScheduler {
   private readonly degradedClisByRun = new Map<string, Set<CliType>>();
   private readonly degradedProfilesByRun = new Map<string, Set<string>>();
   private readonly inFlightNodeOps = new Map<string, number>();
+  private readonly submittingMembers = new Set<string>();
   private readonly parallelRepairUsedNodes = new Set<string>();
   private readonly reapTimers = new Set<ReturnType<typeof setTimeout>>();
   private disposed = false;
@@ -1066,12 +1067,7 @@ export class FrontierScheduler {
               this.reapTimers.delete(reap);
               if (this.disposed) return;
               if (this.options.ptySupervisor.isRunning(mid)) {
-                const cur = db.getMember(mid);
                 this.options.ptySupervisor.kill(mid, true);
-                if (!this.disposed && cur?.status === "COMPLETED") {
-                  const restored = db.updateMember(mid, { status: "COMPLETED" });
-                  this.options.emitEvent({ type: "member.updated", runId, member: restored });
-                }
               }
             }, 400);
             reap.unref?.();
@@ -1563,9 +1559,24 @@ export class FrontierScheduler {
       throw new RequestError(`Proposals can only be submitted to OR nodes (node is ${node.kind})`, 400);
     }
 
+    const member = req.memberId ? db.getMember(req.memberId) : null;
+    if (req.memberId && (!member || member.runId !== runId || member.nodeId !== nodeId)) {
+      throw new NotFoundError("Unknown contender on this OR node");
+    }
+    if (member && this.submittingMembers.has(member.id)) {
+      throw new RequestError("Proposal verification is already in progress for this contender", 409);
+    }
+    const assertOpen = () => {
+      const current = db.getNode(nodeId);
+      if (!current || current.winningProposalId || ["COMPLETED", "FAILED", "SUPERSEDED"].includes(current.status) ||
+        ["COMPLETED", "FAILED", "CANCELLED"].includes(db.getRun(runId)?.status ?? "FAILED")) {
+        throw new RequestError("This tournament is closed to proposals", 409);
+      }
+    };
+    assertOpen();
+    if (member) this.submittingMembers.add(member.id);
     this.inFlightNodeOps.set(nodeId, (this.inFlightNodeOps.get(nodeId) ?? 0) + 1);
     try {
-    const member = req.memberId ? db.getMember(req.memberId) : null;
     const worktreePath = member?.worktreePath ?? null;
     const branchName = member?.branchName ?? null;
     const baseRef = node.baseBranch ?? run.baseBranch;
@@ -1607,6 +1618,7 @@ export class FrontierScheduler {
       return { proposal: {} as NodeProposal, node, fastTrackedWinner: false };
     }
 
+    assertOpen();
     const proposal = db.createProposal(runId, {
       nodeId,
       memberId: member?.id ?? null,
@@ -1658,16 +1670,19 @@ export class FrontierScheduler {
     }
 
     this.maybeArmOrQuorumGrace(run, node);
-    this.scheduleTick(runId);
     return {
       proposal,
       node: db.getNode(nodeId)!,
       fastTrackedWinner: false,
     };
     } finally {
+      if (member) this.submittingMembers.delete(member.id);
       const rem = (this.inFlightNodeOps.get(nodeId) ?? 1) - 1;
-      if (rem <= 0) this.inFlightNodeOps.delete(nodeId);
-      else this.inFlightNodeOps.set(nodeId, rem);
+      if (rem === 0) {
+        this.inFlightNodeOps.delete(nodeId);
+        // Exit salvage may be the last signal for a run with hedging disabled.
+        this.scheduleTick(runId);
+      } else this.inFlightNodeOps.set(nodeId, rem);
     }
   }
 
@@ -2301,6 +2316,7 @@ export class FrontierScheduler {
     // 1. EXPLORE pulse exited or timed out without calling swarm-it propose / deliver:
     //    salvage worktree prototype if it exited 0 OR left concrete edits in its isolated worktree!
     if (member.pulseKind === "EXPLORE") {
+      if (this.submittingMembers.has(memberId) || node.winningProposalId) return;
       const existingFromMember = db.listProposals(runId, node.id).some(p => p.memberId === member.id);
       if (
         !existingFromMember &&
@@ -2314,6 +2330,9 @@ export class FrontierScheduler {
           title: `${member.lens ?? member.cliType} Proposal`,
           summary: lastMsg || `Salvaged exploration prototype from ${member.branchName ?? "worktree"}.`,
           proposedSlices: [],
+        }).catch(error => {
+          // Cancellation or another winner can close the tournament during salvage.
+          if (!(error instanceof RequestError && error.statusCode === 409)) throw error;
         });
         return;
       }
@@ -2635,6 +2654,10 @@ export class FrontierScheduler {
       throw new RequestError("Run has no workspace repository path", 400);
     }
     const root = run.rootNodeId ? db.getNode(run.rootNodeId) : null;
+    if (run.status !== "COMPLETED" || (run.rootNodeId && root?.status !== "COMPLETED") ||
+      db.listNodes(runId).some(node => node.status !== "COMPLETED" && node.status !== "SUPERSEDED")) {
+      throw new RequestError("Cannot apply an incomplete run. Review the worktree diffs and finish verification first.", 409);
+    }
     const branchName = run.integrationBranch ?? root?.branchName;
     if (!branchName) {
       throw new RequestError("Run has no verified integration branch to apply", 400);

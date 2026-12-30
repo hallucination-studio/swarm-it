@@ -315,6 +315,7 @@ describe("AND-OR Frontier Engine, Deterministic Oracle, Hierarchical Merge & Loo
     await api("POST", `/members/${c2.id}/kill`);
 
     await expect.poll(async () => (await api("GET", `/runs/${runId}`)).run.status).toBe("COMPLETED");
+    expect(daemon.db.getMember(c2.id)?.status).toBe("COMPLETED");
     const finalDetail = await api("GET", `/runs/${runId}`);
     expect(finalDetail.run.circuitBreakCount).toBe(2);
     expect(finalDetail.run.autoEscalationCount).toBe(1);
@@ -380,4 +381,48 @@ describe("AND-OR Frontier Engine, Deterministic Oracle, Hierarchical Merge & Loo
     const root = done.nodes.find((n: { id: string }) => n.id === rootId);
     expect(root.winningProposalId).toBe(pCodex.proposal.id);
   }, 15_000);
+});
+
+describe("OR settlement without a periodic hedge tick", () => {
+  async function tournament(verifyCommand: string) {
+    const stub = codexStub();
+    const { daemon, api, cwd } = fixture({ binaryResolver: cli => cli === "codex" ? stub : null }, true);
+    const { run, rootNode, leadMember } = await api("POST", "/runs", {
+      requirement: "Compare patches", mode: "EXPLORE_OR", cliType: "codex", repoPath: cwd,
+      candidateCount: 1, enableHedging: false, verifyCommand,
+    }, 201);
+    writeFileSync(join(leadMember.worktreePath, "change"), "patch");
+    return { daemon, api, run, rootNode, leadMember };
+  }
+
+  it("settles the last recovered patch after verification and preserves its process outcome", async () => {
+    const { daemon, api, run, leadMember } = await tournament("test -f change");
+    await api("POST", `/members/${leadMember.id}/kill`);
+    await expect.poll(async () => (await api("GET", `/runs/${run.id}`)).run.status).toBe("COMPLETED");
+    const detail = await api("GET", `/runs/${run.id}`);
+    expect(detail.proposals).toMatchObject([{ status: "SELECTED", oracleResult: { passed: true } }]);
+    expect(detail.members[0].status).toBe("TERMINATED");
+    daemon.db.createNode(run.id, { kind: "LEAF", status: "READY", title: "Pending", prompt: "Implement" });
+    await api("POST", `/runs/${run.id}/apply`, {}, 409);
+  });
+
+  it.each([false, true])("does not duplicate an in-flight submission on exit (cancel=%s)", async cancel => {
+    const { daemon, api, run, rootNode, leadMember } = await tournament("sleep 0.2 && test -f change");
+    const path = `/runs/${run.id}/nodes/${rootNode.id}/proposals`;
+    const payload = { memberId: leadMember.id, title: "Explicit", summary: "Submitted patch" };
+    await api("POST", path, { ...payload, memberId: "unknown" }, 404);
+    const pending = daemon.scheduler.submitProposal(run.id, rootNode.id, { ...payload, proposedSlices: [] });
+    await api("POST", path, payload, 409);
+    await api("POST", `/members/${leadMember.id}/kill`);
+    if (cancel) {
+      await api("POST", `/runs/${run.id}/cancel`);
+      await expect(pending).rejects.toThrow("closed");
+    } else {
+      await pending;
+    }
+    const detail = await api("GET", `/runs/${run.id}`);
+    expect(detail.run.status).toBe(cancel ? "CANCELLED" : "COMPLETED");
+    expect(detail.proposals.map((p: { title: string }) => p.title)).toEqual(cancel ? [] : ["Explicit"]);
+    await api("POST", path, payload, 409);
+  });
 });

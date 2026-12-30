@@ -154,4 +154,23 @@ describe("SwarmDatabase (AND-OR Frontier Graph & Falsification Ledger)", () => {
     expect(db.getRun(liveRun.id)?.status).toBe("RUNNING");
     expect(db.getMember(liveMember.id)?.status).toBe("ACTIVE");
   });
+
+  it("settles only interrupted local tournaments with no remaining workers, once", () => {
+    const local = (status: "RUNNING" | "AWAITING_HUMAN" | "QUEUED", externalRunId?: string) => {
+      const run = db.createRun({ title: "Interrupted", requirement: "Compare", status, externalRunId });
+      const node = db.createNode(run.id, { kind: "OR", title: "Explore", prompt: "Compare", status: "RUNNING" });
+      db.updateRun(run.id, { rootNodeId: node.id });
+      db.createMember(run.id, { name: "Exited", pulseKind: "EXPLORE", nodeId: node.id, status: "TERMINATED" });
+      return run.id;
+    };
+    const orphan = local("RUNNING");
+    const active = local("RUNNING");
+    db.createMember(active, { name: "Busy", status: "ACTIVE" });
+    const untouched = [active, local("AWAITING_HUMAN"), local("QUEUED"), local("RUNNING", "external")];
+    const before = untouched.map(id => db.getRun(id));
+    expect(db.reconcileStaleProcesses().failedRuns).toMatchObject([{ id: orphan, status: "FAILED", completedAt: expect.any(String) }]);
+    expect(db.reconcileStaleProcesses().failedRuns).toEqual([]);
+    expect(db.listEvents(orphan)).toMatchObject([{ kind: "run_fail", summary: expect.stringContaining("interrupted") }]);
+    expect(untouched.map(id => db.getRun(id))).toEqual(before);
+  });
 });

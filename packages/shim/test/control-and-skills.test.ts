@@ -277,7 +277,11 @@ describe("Control Plane CLI (start, list, status, logs, diff, apply, cancel)", (
           JSON.stringify({
             run,
             nodes: [node],
-            proposals: [],
+            proposals: [{
+              id: "prop-a", runId: run.id, nodeId: node.id, memberId: "mem-11112222", cliType: "dsh",
+              title: "Recovered", summary: "Patch", status: "SELECTED", createdAt: nowIso,
+              oracleResult: { passed: true, exitCode: 0, verifiedAt: nowIso },
+            }],
             ledger: [],
             members: [
               {
@@ -390,6 +394,12 @@ describe("Control Plane CLI (start, list, status, logs, diff, apply, cancel)", (
     const statusOut = captureStream();
     expect(await runStatusCli({ ...baseOpts, args: ["abcd1234"], stdout: statusOut.stream })).toBe(0);
     expect(statusOut.read()).toContain("Frontier Graph");
+    expect(statusOut.read()).toContain("Oracle: PASS (exit 0) | impl-sqlite COMPLETED");
+    run.completedNodes = 1;
+    const partial = captureStream();
+    expect(await runStatusCli({ ...baseOpts, args: ["abcd1234"], stdout: partial.stream })).toBe(0);
+    expect(partial.read()).toContain("only 1/2 nodes completed");
+    run.completedNodes = 2;
     expect(statusOut.read()).toContain("impl-sqlite (dsh)");
 
     // 4. swarm-it logs (default latest run in cwd!)
