@@ -50,6 +50,7 @@ import { NotFoundError, RequestError } from "../webhook/errors.js";
 import { git, type GitOptions, type WorktreeManager } from "../worktree/index.js";
 import { buildPulseCapsule } from "./capsules.js";
 import { runDeterministicOracle } from "./oracle.js";
+import { planParallelRepairSlices } from "./repair-planner.js";
 
 const ACTIVE_MEMBER_STATUSES = new Set<MemberStatus>([
   "SPAWNING",
@@ -124,6 +125,7 @@ export class FrontierScheduler {
   private readonly degradedClisByRun = new Map<string, Set<CliType>>();
   private readonly degradedProfilesByRun = new Map<string, Set<string>>();
   private readonly inFlightNodeOps = new Map<string, number>();
+  private readonly parallelRepairUsedNodes = new Set<string>();
   private readonly reapTimers = new Set<ReturnType<typeof setTimeout>>();
   private disposed = false;
 
@@ -532,10 +534,12 @@ export class FrontierScheduler {
 
     const activeMembers = db.listMembers(run.id).filter(m => ACTIVE_MEMBER_STATUSES.has(m.status));
     const activeCountByProfile = new Map<string, number>();
+    const activeCountByCli = new Map<CliType, number>();
     for (const m of activeMembers) {
       if (m.profileId) {
         activeCountByProfile.set(m.profileId, (activeCountByProfile.get(m.profileId) ?? 0) + 1);
       }
+      activeCountByCli.set(m.cliType, (activeCountByCli.get(m.cliType) ?? 0) + 1);
     }
 
     const excludeSet = new Set<string>(opts?.excludeProfileIds ?? []);
@@ -570,6 +574,7 @@ export class FrontierScheduler {
       targetEffort,
       attemptCount: node.attemptCount,
       activeCountByProfile,
+      activeCountByCli,
       degradedProfileIds: this.degradedProfilesByRun.get(run.id),
       degradedClis: pulseKind === "EXPLORE" ? undefined : this.degradedClisByRun.get(run.id),
       excludeProfileIds: excludeSet.size > 0 ? excludeSet : undefined,
@@ -967,8 +972,9 @@ export class FrontierScheduler {
       }
     }
 
-    // 4b. Speculative Hedging: when Ready Queue is drained and idle slots exist,
-    //     spawn a fast shadow pulse on any straggling LEAF slice exceeding 1.3 * T_p50!
+    // 4b. Stall-Aware Speculative Hedging: when Ready Queue is drained and idle slots exist,
+    //     only spawn a shadow pulse when the primary builder is genuinely stalled (no recent progress)
+    //     or repeatedly failing — never duplicate healthy, actively advancing pulses!
     if (availableSlots > 0 && run.enableHedging) {
       const effectivePool = this.resolveEffectiveProfiles(run);
       if (effectivePool.length >= 2) {
@@ -985,7 +991,13 @@ export class FrontierScheduler {
           );
           if (activeImplementers.length !== 1) continue;
           const primary = activeImplementers[0]!;
-          const elapsedMs = Date.now() - Date.parse(primary.startedAt);
+          const nowMs = Date.now();
+          const elapsedMs = nowMs - Date.parse(primary.startedAt);
+          const lastProgressMs = Math.max(
+            Date.parse(primary.updatedAt),
+            Date.parse(primary.startedAt),
+          );
+          const idleMs = Math.max(0, nowMs - lastProgressMs);
 
           const domain = classifyDomain({
             title: node.title,
@@ -1003,19 +1015,27 @@ export class FrontierScheduler {
           const hedgeThresholdMs =
             this.options.hedgeDelayMs ??
             (this.options.hasCustomBinaryResolver ? 0 : Math.max(18_000, Math.round(fastestMedian * 1.3)));
+          const stallThresholdMs = this.options.hasCustomBinaryResolver
+            ? hedgeThresholdMs
+            : Math.max(60_000, Math.min(hedgeThresholdMs, 90_000));
+          const isStalled = idleMs >= stallThresholdMs;
+          const isStruggling = primary.repeatedErrorStreak >= 2 || primary.errorCount >= 3;
 
-          if (hedgeThresholdMs > 0 && elapsedMs >= hedgeThresholdMs) {
+          if (hedgeThresholdMs > 0 && elapsedMs >= hedgeThresholdMs && (isStalled || isStruggling)) {
             const shadow = this.spawnPulseForNode(run, node, "IMPLEMENT", {
               hedgedFromMember: primary,
             });
             if (shadow) {
               availableSlots--;
+              const hedgeReason = isStruggling
+                ? `${primary.repeatedErrorStreak} repeated / ${primary.errorCount} total errors`
+                : `idle ${Math.round(idleMs / 1000)}s`;
               const hedgeEvt = db.recordEvent({
                 runId: run.id,
                 nodeId: node.id,
                 memberId: shadow.id,
                 kind: "hedged_spawn",
-                summary: `Speculative hedge spawned on ${shadow.cliType}${shadow.model ? ` (${shadow.model})` : ""} for straggler ${primary.name} (${Math.round(elapsedMs / 1000)}s elapsed)`,
+                summary: `Speculative hedge spawned on ${shadow.cliType}${shadow.model ? ` (${shadow.model})` : ""} for ${primary.name} (${Math.round(elapsedMs / 1000)}s elapsed, ${hedgeReason})`,
                 currentWork: shadow.currentWork,
                 toolName: null,
                 decisionAction: "allow",
@@ -1251,6 +1271,53 @@ export class FrontierScheduler {
       this.options.emitEvent({ type: "run.event", runId: run.id, event: evt });
 
       if (integrating.attemptCount < integrating.maxAttempts) {
+        // Fan out parallel disjoint repair slices when the integrated Oracle reveals failures
+        // across >= 2 non-overlapping source modules rather than serializing everything into 1 pulse!
+        if (
+          integrating.attemptCount === 0 &&
+          !this.parallelRepairUsedNodes.has(integrating.id) &&
+          integrating.worktreePath &&
+          existsSync(integrating.worktreePath)
+        ) {
+          const repairSlices = planParallelRepairSlices({
+            worktreePath: integrating.worktreePath,
+            oracleOutput: oracle.output,
+            verifyCommand: integrating.contract.verifyCommand,
+            maxSlices: Math.min(4, Math.max(2, run.maxConcurrency)),
+          });
+          if (repairSlices.length >= 2) {
+            this.parallelRepairUsedNodes.add(integrating.id);
+            const reopened = db.updateNode(integrating.id, {
+              status: "RUNNING",
+              attemptCount: integrating.attemptCount + 1,
+              lastOracle: oracle,
+            });
+            this.emitNode(reopened);
+            const repairChildren = this.createChildSlices(
+              run,
+              reopened,
+              repairSlices,
+              reopened.contract.interfaceSpec ?? null,
+              null,
+            );
+            const fanEvt = db.recordEvent({
+              runId: run.id,
+              nodeId: reopened.id,
+              memberId: null,
+              kind: "node_fissioned",
+              summary: `Parallel repair fission: spawned ${repairChildren.length} disjoint repair slice(s) from failing integration suites`,
+              currentWork: null,
+              toolName: null,
+              decisionAction: "allow",
+              tokenDelta: null,
+              durationMs: null,
+            });
+            this.options.emitEvent({ type: "run.event", runId: run.id, event: fanEvt });
+            this.scheduleTick(run.id);
+            return;
+          }
+        }
+
         this.integrationConflicts.set(
           integrating.id,
           `Child branches merged cleanly, but integrated Oracle \`${oracle.command}\` failed (exit ${oracle.exitCode}):\n${oracle.output}`,
@@ -1851,6 +1918,8 @@ export class FrontierScheduler {
       });
       emitEvent({ type: "member.updated", runId, member: doneArchitect });
     }
+    // Preempt any duplicate/hedged sibling pulse still running on the now-fissioned node!
+    this.killActivePulsesOnNode(nodeId, member?.id);
 
     this.scheduleTick(runId);
     return {
@@ -1996,6 +2065,32 @@ export class FrontierScheduler {
     if (!node || node.runId !== runId) throw new NotFoundError("Unknown frontier node");
 
     const member = req.memberId ? db.getMember(req.memberId) : null;
+    // Never let an IMPLEMENT pulse prematurely complete a node already delegated via `swarm-it fission`.
+    if (
+      node.kind === "AND" &&
+      member?.pulseKind === "IMPLEMENT" &&
+      db.listChildNodes(runId, nodeId).length > 0
+    ) {
+      const skippedOracle = await runDeterministicOracle({
+        repoPath: run.repoPath,
+        worktreePath: node.worktreePath ?? run.repoPath,
+        baseRef: node.baseBranch ?? run.baseBranch,
+        contract: { ...node.contract, verifyCommand: null, allowedPaths: [] },
+        timeoutMs: 5000,
+      });
+      return {
+        accepted: false,
+        node,
+        oracle: {
+          ...skippedOracle,
+          passed: false,
+          exitCode: 409,
+          output: "Node was already fissioned into child AND slices; wait for child integration.",
+        },
+        ledgerEntry: null,
+      };
+    }
+
     const worktreePath = member?.worktreePath ?? node.worktreePath ?? run.repoPath;
     const branchName = member?.branchName ?? node.branchName ?? null;
     const baseRef = node.baseBranch ?? run.baseBranch;
@@ -2267,6 +2362,18 @@ export class FrontierScheduler {
     // 4. IMPLEMENT / INTEGRATE pulse exited or timed out without calling swarm-it deliver:
     //    always gate through hard external Oracle + Scope Audit — NEVER mark COMPLETED blindly!
     if (member.pulseKind === "IMPLEMENT" || member.pulseKind === "INTEGRATE") {
+      // CRITICAL: If this IMPLEMENT pulse called `swarm-it fission` before exiting, the node is now
+      // an active composite AND parent with child slices. Its exit MUST NOT overwrite the parent
+      // node to COMPLETED, or all child slice branches will be orphaned without merging!
+      if (
+        member.pulseKind === "IMPLEMENT" &&
+        node.kind === "AND" &&
+        db.listChildNodes(runId, node.id).length > 0
+      ) {
+        this.scheduleTick(runId);
+        return;
+      }
+
       const targetWt = member.worktreePath ?? node.worktreePath ?? run.repoPath;
       const baseRef = node.baseBranch ?? run.baseBranch;
       if (

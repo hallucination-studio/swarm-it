@@ -66,6 +66,7 @@ export interface SelectProfileInput {
   targetEffort: ReasoningEffort;
   attemptCount?: number;
   activeCountByProfile?: ReadonlyMap<string, number>;
+  activeCountByCli?: ReadonlyMap<CliType, number>;
   degradedProfileIds?: ReadonlySet<string>;
   degradedClis?: ReadonlySet<CliType>;
   excludeProfileIds?: ReadonlySet<string>;
@@ -145,6 +146,7 @@ export function rankProfilesForTask(input: SelectProfileInput): ScoredProfileCho
     targetEffort,
     attemptCount = 0,
     activeCountByProfile,
+    activeCountByCli,
     degradedProfileIds,
     degradedClis,
     excludeProfileIds,
@@ -199,7 +201,9 @@ export function rankProfilesForTask(input: SelectProfileInput): ScoredProfileCho
     }
 
     const activeLoad = activeCountByProfile?.get(profile.id) ?? 0;
-    const loadFactor = 1 / (1 + activeLoad * 0.22);
+    const cliActiveLoad = activeCountByCli?.get(profile.cliType) ?? 0;
+    const cliLoadPenalty = pulseKind === "IMPLEMENT" ? cliActiveLoad * 0.55 : cliActiveLoad * 0.15;
+    const loadFactor = 1 / (1 + activeLoad * 0.22 + cliLoadPenalty);
     const diversityFactor =
       preferDifferentCliFrom && profile.cliType === preferDifferentCliFrom && pool.some(p => p.cliType !== preferDifferentCliFrom)
         ? 0.18

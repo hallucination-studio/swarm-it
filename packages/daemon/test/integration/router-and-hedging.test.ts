@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
@@ -10,6 +10,7 @@ import {
   rankProfilesForTask,
   resolveSafeAgyModel,
 } from "../../src/router/index.js";
+import { planParallelRepairSlices } from "../../src/frontier/repair-planner.js";
 import { codexStub, fixture } from "./fixture.js";
 
 describe("v2.1 Adaptive Bandit Router, Gate 0, AGY Official-Gemini Guard & Speculative Hedging", () => {
@@ -313,4 +314,110 @@ describe("v2.1 Adaptive Bandit Router, Gate 0, AGY Official-Gemini Guard & Specu
     expect(shadowMember).toBeTruthy();
     expect(shadowMember.cliType).toBe("pi");
   }, 12_000);
+
+  it("spreads parallel IMPLEMENT slices across distinct healthy CLI families via activeCountByCli", () => {
+    const profiles = [
+      { id: "pi:m1:medium", cliType: "pi" as const, model: "m1", effort: "medium" as const, enabled: true, costWeight: 1 },
+      { id: "pi:m2:medium", cliType: "pi" as const, model: "m2", effort: "medium" as const, enabled: true, costWeight: 1 },
+      { id: "codex:c1:medium", cliType: "codex" as const, model: "c1", effort: "medium" as const, enabled: true, costWeight: 1 },
+    ];
+    const now = new Date().toISOString();
+    const stats = [
+      { profileId: "pi:m1:medium", cliType: "pi" as const, model: "m1", effort: "medium" as const, domain: "general" as const, alpha: 4, beta: 1, passRate: 0.8, medianDurationMs: 12_000, timeoutCount: 0, sampleCount: 3, updatedAt: now },
+      { profileId: "pi:m2:medium", cliType: "pi" as const, model: "m2", effort: "medium" as const, domain: "general" as const, alpha: 4, beta: 1, passRate: 0.8, medianDurationMs: 14_000, timeoutCount: 0, sampleCount: 3, updatedAt: now },
+      { profileId: "codex:c1:medium", cliType: "codex" as const, model: "c1", effort: "medium" as const, domain: "general" as const, alpha: 4, beta: 1, passRate: 0.8, medianDurationMs: 20_000, timeoutCount: 0, sampleCount: 3, updatedAt: now },
+    ];
+
+    const ranked = rankProfilesForTask({
+      profiles,
+      stats,
+      domain: "general",
+      pulseKind: "IMPLEMENT",
+      targetEffort: "medium",
+      activeCountByProfile: new Map([["pi:m1:medium", 1]]),
+      activeCountByCli: new Map([["pi", 2]]),
+      deterministic: true,
+    });
+    expect(ranked[0]!.profile.cliType).toBe("codex");
+  });
+
+  it("plans disjoint parallel repair slices from multi-suite pytest failures", () => {
+    const repo = mkdtempSync(join(tmpdir(), "swarm-repair-plan-"));
+    onTestFinished(() => rmSync(repo, { recursive: true, force: true }));
+    mkdirSync(join(repo, "pkg/integration"), { recursive: true });
+    writeFileSync(join(repo, "pkg/conn.py"), "class Conn: pass\n");
+    writeFileSync(join(repo, "pkg/records.py"), "class Records: pass\n");
+    writeFileSync(join(repo, "pkg/integration/async_mix.py"), "class AsyncMix: pass\n");
+
+    const oracleOutput = [
+      "FAILED unit_tests/test_pkg_conn.py::TestConn::test_handshake - AssertionError",
+      "FAILED unit_tests/test_pkg_records.py::TestRec::test_aead - ValueError",
+      "FAILED unit_tests/test_pkg_integration_async_mix.py::TestMix::test_send - AttributeError",
+    ].join("\n");
+
+    const slices = planParallelRepairSlices({
+      worktreePath: repo,
+      oracleOutput,
+      verifyCommand: "PYTHONPATH=. /opt/venv/bin/pytest --timeout=2 unit_tests/ -q --tb=line",
+      maxSlices: 3,
+    });
+
+    expect(slices).toHaveLength(3);
+    const allAllowed = slices.flatMap(s => s.allowedPaths);
+    expect(new Set(allAllowed).size).toBe(3);
+    expect(allAllowed).toEqual(
+      expect.arrayContaining(["pkg/conn.py", "pkg/records.py", "pkg/integration/async_mix.py"]),
+    );
+    expect(slices.every(s => s.verifyCommand === null)).toBe(true);
+  });
+
+  it("never lets an exiting IMPLEMENT pulse prematurely complete a parent node after sub-fission", async () => {
+    const stub = codexStub();
+    const { daemon, api, cwd } = fixture(
+      { binaryResolver: cli => (cli === "codex" ? stub : null) },
+      true,
+    );
+
+    const created = await api(
+      "POST",
+      "/runs",
+      {
+        requirement: "Implement multi-file subsystem",
+        repoPath: cwd,
+        cliType: "codex",
+        mode: "DIRECT_LEAF",
+        maxConcurrency: 2,
+      },
+      201,
+    );
+    const runId = created.run.id as string;
+    const rootId = created.rootNode.id as string;
+    const leadId = created.leadMember.id as string;
+
+    // Lead IMPLEMENT pulse delegates via `swarm-it fission` into 2 child slices
+    await api("POST", `/runs/${runId}/nodes/${rootId}/fission`, {
+      memberId: leadId,
+      interfaceSpec: "export interface Mod {}",
+      slices: [
+        { key: "a", title: "Slice A", prompt: "Write a.ts", allowedPaths: ["a.ts"], dependsOn: [] },
+        { key: "b", title: "Slice B", prompt: "Write b.ts", allowedPaths: ["b.ts"], dependsOn: [] },
+      ],
+    });
+
+    // Now simulate the lead IMPLEMENT pulse process exiting 0 right after calling fission
+    await daemon.scheduler.handlePulseExit(runId, leadId, 0);
+
+    const rootAfterExit = daemon.db.getNode(rootId)!;
+    expect(rootAfterExit.kind).toBe("AND");
+    expect(rootAfterExit.status).toBe("RUNNING");
+    expect(daemon.db.getRun(runId)?.status).toBe("RUNNING");
+
+    // Late deliver call from that same IMPLEMENT pulse must also be rejected
+    const lateDeliver = await api("POST", `/runs/${runId}/nodes/${rootId}/deliver`, {
+      memberId: leadId,
+      summary: "Late exit summary",
+    });
+    expect(lateDeliver.accepted).toBe(false);
+    expect(daemon.db.getNode(rootId)?.status).toBe("RUNNING");
+  }, 15_000);
 });

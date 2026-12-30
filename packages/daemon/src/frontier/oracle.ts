@@ -27,10 +27,25 @@ function execShellVerify(
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    let output = "";
+    let headOutput = "";
+    let tailOutput = "";
+    let truncated = false;
     let timedOut = false;
     const collect = (chunk: string | Buffer) => {
-      output = (output + String(chunk)).slice(-12_000);
+      const text = String(chunk);
+      if (!truncated && headOutput.length < 12_000) {
+        const room = 12_000 - headOutput.length;
+        if (text.length <= room) {
+          headOutput += text;
+        } else {
+          headOutput += text.slice(0, room);
+          tailOutput = text.slice(room).slice(-12_000);
+          truncated = true;
+        }
+      } else {
+        truncated = true;
+        tailOutput = (tailOutput + text).slice(-12_000);
+      }
     };
     child.stdout.on("data", collect);
     child.stderr.on("data", collect);
@@ -46,11 +61,14 @@ function execShellVerify(
       }
     }, timeoutMs);
 
+    const combinedOutput = () =>
+      truncated ? `${headOutput}\n...[truncated]...\n${tailOutput}` : headOutput;
+
     child.once("error", err => {
       clearTimeout(timer);
       resolve({
         exitCode: 127,
-        output: `${output}\n${err.message}`.trim(),
+        output: `${combinedOutput()}\n${err.message}`.trim(),
         timedOut: false,
       });
     });
@@ -60,13 +78,13 @@ function execShellVerify(
       if (timedOut) {
         resolve({
           exitCode: 124,
-          output: `${output}\nOracle verification timed out after ${timeoutMs}ms.`.trim(),
+          output: `${combinedOutput()}\nOracle verification timed out after ${timeoutMs}ms.`.trim(),
           timedOut: true,
         });
       } else {
         resolve({
           exitCode: code ?? 1,
-          output: output.trim(),
+          output: combinedOutput().trim(),
           timedOut: false,
         });
       }
